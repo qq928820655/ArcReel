@@ -525,6 +525,40 @@ describe("AddCredentialModal", () => {
       expect(apiKeyInput()).toBeEnabled();
     });
 
+    it("fills model candidates from the imported provider's enabled models", async () => {
+      vi.spyOn(API, "listCustomProviders").mockResolvedValue({
+        providers: [
+          {
+            ...sampleProvider,
+            models: [
+              { model_id: "claude-sonnet-5", is_enabled: true },
+              { model_id: "claude-opus-4-6", is_enabled: true },
+              { model_id: "disabled-model", is_enabled: false },
+            ] as import("@/types/custom-provider").CustomProviderModelInfo[],
+          },
+        ],
+      });
+      render(
+        <AddCredentialModal
+          open
+          presets={presets}
+          customSentinelId="__custom__"
+          onSubmit={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.click(await screen.findByTestId("import-from-provider"));
+      fireEvent.click(await screen.findByTestId("import-provider-option"));
+
+      fireEvent.click(screen.getByRole("button", { name: "显示候选模型" }));
+      await waitFor(() => {
+        expect(screen.getByRole("option", { name: "claude-sonnet-5" })).toBeInTheDocument();
+      });
+      expect(screen.getByRole("option", { name: "claude-opus-4-6" })).toBeInTheDocument();
+      // 停用的模型不进候选
+      expect(screen.queryByRole("option", { name: "disabled-model" })).not.toBeInTheDocument();
+    });
+
     it("does not show import button in edit mode", async () => {
       vi.spyOn(API, "listCustomProviders").mockResolvedValue({
         providers: [sampleProvider],

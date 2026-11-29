@@ -216,6 +216,10 @@ export function AddCredentialModal({
     }
     setImportSource(provider);
     invalidateDiscoveredModels();
+    // 用该供应商已配置的启用模型填充候选：导入后即可从下拉直接选，不必手动输入模型 ID
+    // 或再点一次「发现模型」。仍可点发现覆盖为远端实时列表。
+    const importedModels = provider.models.filter((m) => m.is_enabled).map((m) => m.model_id);
+    setModelOptions(importedModels);
     invalidateDraftTest();
     useAppStore
       .getState()
