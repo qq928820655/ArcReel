@@ -154,6 +154,31 @@ def test_capabilities_view_reports_base_overrides_and_effective(pool_app):
     assert view["effective"]["durations"] == [4, 8, 12]
 
 
+def test_writes_reload_worker_pool_table(pool_app):
+    """增删改池后必须 reload worker：池表只在 reload 时装载，不刷新则删掉的成员继续被分配。"""
+
+    class _FakeWorker:
+        def __init__(self) -> None:
+            self.reloads = 0
+
+        async def reload_limits(self) -> None:
+            self.reloads += 1
+
+    worker = _FakeWorker()
+    pool_app.app.state.generation_worker = worker
+
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    assert worker.reloads == 1
+
+    resp = pool_app.put(f"/api/v1/system/source-pools/{created['id']}", json=_pool_body(members=[]))
+    assert resp.status_code == 200, resp.text
+    assert worker.reloads == 2
+
+    resp = pool_app.delete(f"/api/v1/system/source-pools/{created['id']}")
+    assert resp.status_code == 200, resp.text
+    assert worker.reloads == 3
+
+
 def test_capabilities_view_404_for_unknown_pool(pool_app):
     resp = pool_app.get("/api/v1/system/source-pools/99999/capabilities")
     assert resp.status_code == 404

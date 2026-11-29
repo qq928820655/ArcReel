@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -61,6 +61,21 @@ class PoolView(BaseModel):
     capability_overrides: dict[str, object] | None
     enabled: bool
     members: list[PoolMemberView]
+
+
+async def _reload_worker_pools(request: Request) -> None:
+    """池配置写入后刷新 worker 的内存池表，让分配立即看到新成员。
+
+    worker 的 ``PoolTable`` 只在 ``reload_limits`` 时装载（``_expand_pool_task`` 只读内存、不查库），
+    增删改池后不 reload，被删的成员会继续留在内存里被分配。与 ``custom_providers`` / ``providers``
+    的失效入口同口径：清 backend 缓存 + reload worker。
+    """
+    from server.services.tasks.generation_context import invalidate_backend_cache
+
+    invalidate_backend_cache()
+    worker = getattr(request.app.state, "generation_worker", None)
+    if worker:
+        await worker.reload_limits()
 
 
 async def _validate_member(session: AsyncSession, provider_id: str, model_id: str) -> None:
@@ -124,7 +139,9 @@ async def list_source_pools(session: AsyncSession = Depends(get_async_session)) 
 
 
 @router.post("/system/source-pools")
-async def create_source_pool(body: PoolPayload, session: AsyncSession = Depends(get_async_session)) -> PoolView:
+async def create_source_pool(
+    body: PoolPayload, request: Request, session: AsyncSession = Depends(get_async_session)
+) -> PoolView:
     for member in body.members:
         await _validate_member(session, member.provider_id, member.model_id)
     await _validate_capability_member(session, body)
@@ -139,12 +156,13 @@ async def create_source_pool(body: PoolPayload, session: AsyncSession = Depends(
     )
     await repo.replace_members(pool.id, [(m.provider_id, m.model_id) for m in body.members])
     await session.commit()
+    await _reload_worker_pools(request)
     return await _view(repo, pool)
 
 
 @router.put("/system/source-pools/{pool_id}")
 async def update_source_pool(
-    pool_id: int, body: PoolPayload, session: AsyncSession = Depends(get_async_session)
+    pool_id: int, body: PoolPayload, request: Request, session: AsyncSession = Depends(get_async_session)
 ) -> PoolView:
     for member in body.members:
         await _validate_member(session, member.provider_id, member.model_id)
@@ -161,17 +179,21 @@ async def update_source_pool(
     pool.enabled = body.enabled
     await repo.replace_members(pool_id, [(m.provider_id, m.model_id) for m in body.members])
     await session.commit()
+    await _reload_worker_pools(request)
     return await _view(repo, pool)
 
 
 @router.delete("/system/source-pools/{pool_id}")
-async def delete_source_pool(pool_id: int, session: AsyncSession = Depends(get_async_session)) -> dict[str, bool]:
+async def delete_source_pool(
+    pool_id: int, request: Request, session: AsyncSession = Depends(get_async_session)
+) -> dict[str, bool]:
     repo = SourcePoolRepository(session)
     pool = await repo.get_pool(pool_id)
     if pool is None:
         raise NotFoundError("source_pool_not_found", pool_id=pool_id)
     await repo.delete_pool(pool_id)
     await session.commit()
+    await _reload_worker_pools(request)
     return {"deleted": True}
 
 
