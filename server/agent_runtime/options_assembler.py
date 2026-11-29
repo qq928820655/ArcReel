@@ -51,34 +51,65 @@ _EMBEDDED_AGENT_TOKEN_EXPIRY_SECONDS = 15 * 60
 # 1.5 MB 源 × 4/3 base64 ≈ 10 MB，取 32 MiB 留余量。官方无推荐值。
 CLI_STDOUT_MAX_BUFFER_BYTES = 32 * 1024 * 1024
 
-# 自动压缩窗口（token）。CLI 的 ``--autocompact`` 接受 100000–1000000 或 "auto"；
-# 默认的 auto 会在约 168k 就触发压缩，而压缩本身要把整段上下文喂回模型生成摘要，
-# 单次 48–120 秒，叠加正常推理很容易撞满网关 120 秒超时（表现为 524）。把窗口抬到
-# 300k，让压缩在约 280k 才触发，避免长会话在 168k 附近反复压缩-震荡。
-# 通过 ``ARCREEL_AUTOCOMPACT_WINDOW`` 覆盖；空串或非法值回落默认。
-_DEFAULT_AUTOCOMPACT_WINDOW = 300_000
+# 自动压缩窗口（token）。CLI 的 ``--autocompact`` 接受 100000–1000000 或 "auto"。
+# 默认用 "auto"：由 CLI 按模型真实上下文窗口自适应算阈值——不同模型窗口不同（如
+# deepseek-v4.1-flash 是 200k，官方 Sonnet 可到 1M），写死一个数值在窗口小的模型上会越界。
+# 需要更激进/更保守地压缩时，在凭证上配 auto_compact_window 覆盖。
+# 环境变量 ``ARCREEL_AUTOCOMPACT_WINDOW`` 作全局兜底；空串或非法值回落 "auto"。
+_DEFAULT_AUTOCOMPACT_WINDOW = "auto"
+# CLI ``--autocompact`` 的合法窗口范围（数值形态）。
+_AUTOCOMPACT_MIN, _AUTOCOMPACT_MAX = 100_000, 1_000_000
 
 
-def _resolve_autocompact_window() -> str:
-    """``--autocompact`` 的取值：合法窗口值原样返回，否则回落到默认 300k。
+def _valid_autocompact_window(value: int | None) -> str | None:
+    """把候选窗口值校验成 CLI 可接受的字符串；越界返回 ``None``（交由上层继续回落）。"""
+    if value is None:
+        return None
+    if not _AUTOCOMPACT_MIN <= value <= _AUTOCOMPACT_MAX:
+        return None
+    return str(value)
+
+
+def _resolve_autocompact_window(credential_window: int | None = None) -> str:
+    """``--autocompact`` 的取值，优先级：凭证值 → 环境变量 → 默认 "auto"。
 
     CLI 只认 ``auto`` 或 100000–1000000 的整数；这里做同样的边界校验，非法输入不传下去
-    （否则 CLI 启动即报错）。
+    （否则 CLI 启动即报错）。凭证值越界视为未配置，继续看环境变量。
     """
+    from_credential = _valid_autocompact_window(credential_window)
+    if from_credential is not None:
+        return from_credential
+
     raw = os.environ.get("ARCREEL_AUTOCOMPACT_WINDOW", "").strip()
     if not raw:
-        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
+        return _DEFAULT_AUTOCOMPACT_WINDOW
     if raw == "auto":
         return raw
     try:
         value = int(raw)
     except ValueError:
-        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 非法（%r），回落默认 %d", raw, _DEFAULT_AUTOCOMPACT_WINDOW)
-        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
-    if not 100_000 <= value <= 1_000_000:
-        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 越界（%d），回落默认 %d", value, _DEFAULT_AUTOCOMPACT_WINDOW)
-        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
-    return str(value)
+        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 非法（%r），回落默认 %s", raw, _DEFAULT_AUTOCOMPACT_WINDOW)
+        return _DEFAULT_AUTOCOMPACT_WINDOW
+    from_env = _valid_autocompact_window(value)
+    if from_env is None:
+        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 越界（%d），回落默认 %s", value, _DEFAULT_AUTOCOMPACT_WINDOW)
+        return _DEFAULT_AUTOCOMPACT_WINDOW
+    return from_env
+
+
+def _resolve_context_window(credential_window: int | None) -> int | None:
+    """模型上下文窗口（token）取值：凭证值优先，未配置或非法返回 ``None``（交给 CLI/模型默认）。
+
+    该值只作声明：是否真正生效取决于上游模型是否支持对应窗口（如官方 Sonnet 的 1M beta）；
+    第三方中转可能忽略。传下去通过 ``--max-context-tokens`` 之类的口径由 CLI 决定，这里只
+    给一个正整数边界校验，避免把垃圾值塞进参数。
+    """
+    if credential_window is None:
+        return None
+    if credential_window <= 0:
+        logger.warning("凭证 context_window 非法（%d），忽略", credential_window)
+        return None
+    return credential_window
 
 
 class AgentEnv(dict[str, str]):
@@ -88,9 +119,19 @@ class AgentEnv(dict[str, str]):
     会话层；没有生效凭证、env 回退到系统设置时为默认值。
     """
 
-    def __init__(self, env: dict[str, str], *, agent_pricing: AgentPricing) -> None:
+    def __init__(
+        self,
+        env: dict[str, str],
+        *,
+        agent_pricing: AgentPricing,
+        context_window: int | None = None,
+        auto_compact_window: int | None = None,
+    ) -> None:
         super().__init__(env)
         self.agent_pricing = agent_pricing
+        # 凭证级窗口覆盖；None 表示未配置，由 build_options 回落环境变量/默认。
+        self.context_window = context_window
+        self.auto_compact_window = auto_compact_window
 
 
 def agent_pricing_of(options: object) -> AgentPricing:
@@ -115,7 +156,12 @@ async def load_provider_env_overrides() -> dict[str, str]:
     async with async_session_factory() as session:
         anthropic = await build_anthropic_env(session)
 
-    result = AgentEnv(anthropic.env, agent_pricing=anthropic.pricing)
+    result = AgentEnv(
+        anthropic.env,
+        agent_pricing=anthropic.pricing,
+        context_window=anthropic.context_window,
+        auto_compact_window=anthropic.auto_compact_window,
+    )
     for key in OTHER_PROVIDER_ENV_KEYS:
         result[key] = ""
     return result
@@ -384,6 +430,16 @@ class OptionsAssembler:
                 ),
             }
         )
+        # 压缩窗口：凭证值优先，其次环境变量，最后默认 300k。走 CLI 认的
+        # CLAUDE_CODE_AUTO_COMPACT_WINDOW（等价 --autocompact），会被钳到模型真实窗口。
+        provider_env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = _resolve_autocompact_window(
+            getattr(provider_env, "auto_compact_window", None)
+        )
+        # 模型上下文窗口：仅在凭证显式配置时注入 CLAUDE_CODE_MAX_CONTEXT_TOKENS，否则交给
+        # CLI/模型默认。该值只作声明，是否生效取决于上游模型是否支持（第三方中转可能忽略）。
+        context_window = _resolve_context_window(getattr(provider_env, "context_window", None))
+        if context_window is not None:
+            provider_env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(context_window)
         user_id = self._user_id_provider()
 
         def _build_sandbox_and_mcp_server() -> tuple[dict[str, Any], McpSdkServerConfig]:
@@ -425,9 +481,7 @@ class OptionsAssembler:
             max_buffer_size=CLI_STDOUT_MAX_BUFFER_BYTES,
             # CLI 只在该开关下把 stdin 收到的用户消息带 uuid 回放到 stdout。
             # 不开则回放副本根本不出现：echo 去重与用户消息身份映射都不会触发。
-            # autocompact 把压缩窗口抬到 300k，避开默认约 168k 触发点——压缩单次耗时
-            # 48–120 秒，太频繁会叠加推理撞满网关 120 秒超时。
-            extra_args={"replay-user-messages": None, "autocompact": _resolve_autocompact_window()},
+            extra_args={"replay-user-messages": None},
             resume=resume_id,
             session_id=session_id,
             can_use_tool=can_use_tool,

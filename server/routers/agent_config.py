@@ -111,6 +111,8 @@ class CredentialResponse(BaseModel):
     opus_model: str | None
     subagent_model: str | None
     multiplier: float
+    context_window: int | None
+    auto_compact_window: int | None
     # 主模型、haiku、sonnet、opus、子智能体五个档位实际调用的模型名与定价状态，顺序固定。
     tiers: list[TierStatusResponse]
     is_active: bool
@@ -133,6 +135,10 @@ class CreateCredentialRequest(BaseModel):
     sonnet_model: str | None = None
     opus_model: str | None = None
     subagent_model: str | None = None
+    # 模型上下文窗口（token）：留空交给 CLI/模型默认。只作声明，实际生效取决于上游是否支持。
+    context_window: int | None = Field(default=None, ge=1)
+    # 自动压缩窗口（token）：留空回落环境变量/默认 300k。范围与 CLI --autocompact 一致。
+    auto_compact_window: int | None = Field(default=None, ge=100_000, le=1_000_000)
     # Agent 凭证倍率（docs/adr/0100）：订阅制网关可填 0，费用记 0。
     multiplier: float = Field(default=1.0, ge=0, allow_inf_nan=False)
     # 档位 → 条目绑定（「模型厂商/官方模型名」，docs/adr/0105）；值为 null 的档位忽略。
@@ -149,6 +155,9 @@ class UpdateCredentialRequest(BaseModel):
     sonnet_model: str | None = None
     opus_model: str | None = None
     subagent_model: str | None = None
+    # 显式传 null 可清空窗口覆盖（回到默认）。
+    context_window: int | None = Field(default=None, ge=1)
+    auto_compact_window: int | None = Field(default=None, ge=100_000, le=1_000_000)
     multiplier: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     # 按档位合并：给出的档位设为该条目，值为 null 的档位解除绑定，没给出的档位保持不变。
     tier_bindings: dict[Tier, str | None] | None = None
@@ -176,6 +185,8 @@ def _cred_to_response(cred: AgentAnthropicCredential, settings: dict[str, str]) 
         opus_model=cred.opus_model,
         subagent_model=cred.subagent_model,
         multiplier=cred.multiplier,
+        context_window=cred.context_window,
+        auto_compact_window=cred.auto_compact_window,
         tiers=[
             TierStatusResponse(
                 tier=status.tier,
@@ -287,6 +298,8 @@ async def create_credential(
         opus_model=body.opus_model,
         subagent_model=body.subagent_model,
         multiplier=body.multiplier,
+        context_window=body.context_window,
+        auto_compact_window=body.auto_compact_window,
         tier_bindings={tier: ref for tier, ref in bindings.items() if ref is not None},
     )
     # 自动 active 策略：activate=True，或 (activate=None 且当前无 active)

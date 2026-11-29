@@ -79,10 +79,16 @@ _TIER_ENV_KEYS: dict[Tier, str] = {
 
 @dataclass(frozen=True)
 class AnthropicEnv:
-    """注入 Agent 会话的 ANTHROPIC_* 环境变量，以及取自同一行凭证的计价依据（没有生效凭证时为默认值）。"""
+    """注入 Agent 会话的 ANTHROPIC_* 环境变量，以及取自同一行凭证的计价依据（没有生效凭证时为默认值）。
+
+    ``context_window`` / ``auto_compact_window`` 是凭证级的窗口覆盖；为 ``None`` 表示未配置，
+    由调用方回落环境变量或默认值。
+    """
 
     env: dict[str, str]
     pricing: AgentPricing
+    context_window: int | None = None
+    auto_compact_window: int | None = None
 
 
 async def build_anthropic_env(session: AsyncSession) -> AnthropicEnv:
@@ -107,7 +113,12 @@ async def build_anthropic_env(session: AsyncSession) -> AnthropicEnv:
             "ANTHROPIC_BASE_URL": cred.base_url or "",
             **{_TIER_ENV_KEYS[tier]: models[tier] for tier in TIERS},
         }
-        return AnthropicEnv(env=env, pricing=agent_pricing(cred, settings))
+        return AnthropicEnv(
+            env=env,
+            pricing=agent_pricing(cred, settings),
+            context_window=cred.context_window,
+            auto_compact_window=cred.auto_compact_window,
+        )
 
     # 无 active credential — 回退 system_settings（双轨期兼容）
     return AnthropicEnv(

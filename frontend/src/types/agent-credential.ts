@@ -53,6 +53,10 @@ export interface AgentCredential {
   sonnet_model: string | null;
   opus_model: string | null;
   subagent_model: string | null;
+  /** 模型上下文窗口（token）；null 表示交给 CLI/模型默认。 */
+  context_window: number | null;
+  /** 自动压缩窗口（token）；null 表示回落默认 300k。 */
+  auto_compact_window: number | null;
   /** Agent 凭证倍率，乘在这条凭证每次调用的参考费用上；0 表示不计费用。 */
   multiplier: number;
   /** 五个档位的定价状态，顺序固定：主模型、haiku、sonnet、opus、子智能体。 */
@@ -74,6 +78,10 @@ export interface CreateAgentCredentialRequest {
   sonnet_model?: string | null;
   opus_model?: string | null;
   subagent_model?: string | null;
+  /** 模型上下文窗口（token）；留空/ null 表示交给默认。 */
+  context_window?: number | null;
+  /** 自动压缩窗口（token）；留空/ null 表示回落默认 300k。 */
+  auto_compact_window?: number | null;
   multiplier?: number;
   /** 档位 → 模型条目（「模型厂商/官方模型名」）；更新时按档位合并，null 解除该档位的绑定。 */
   tier_bindings?: Partial<Record<AgentCredentialTier, string | null>>;

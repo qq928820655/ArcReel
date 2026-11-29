@@ -109,3 +109,28 @@ async def test_update_partial(async_session) -> None:
 async def test_get_active_when_none(async_session) -> None:
     repo = AgentCredentialRepository(async_session)
     assert await repo.get_active() is None
+
+
+@pytest.mark.asyncio
+async def test_create_persists_window_overrides(async_session) -> None:
+    """上下文窗口与自动压缩窗口随凭证落库；未配置时为 None。"""
+    repo = AgentCredentialRepository(async_session)
+    with_windows = await repo.create(
+        preset_id="__custom__",
+        display_name="X",
+        base_url="https://x",
+        api_key="k",
+        context_window=200000,
+        auto_compact_window=180000,
+    )
+    without = await repo.create(preset_id="__custom__", display_name="Y", base_url="https://y", api_key="k2")
+    await async_session.flush()
+
+    fetched = await repo.get(with_windows.id)
+    assert fetched is not None
+    assert (fetched.context_window, fetched.auto_compact_window) == (200000, 180000)
+
+    plain = await repo.get(without.id)
+    assert plain is not None
+    assert plain.context_window is None
+    assert plain.auto_compact_window is None

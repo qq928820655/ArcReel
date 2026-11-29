@@ -129,9 +129,12 @@ async def test_build_threads_injected_deps_into_options(tmp_path: Path) -> None:
     assert "PreToolUse" in options.hooks
     # sandbox 启用 → sandbox settings 编译进 options
     assert options.sandbox.get("enabled") is True
-    # 用户消息回放开关：缺失则 SDK 不回放副本，身份映射无从建立；
-    # autocompact 把压缩窗口抬到 300k，避开默认约 168k 触发点
-    assert options.extra_args == {"replay-user-messages": None, "autocompact": "300000"}
+    # 用户消息回放开关：缺失则 SDK 不回放副本，身份映射无从建立
+    assert options.extra_args == {"replay-user-messages": None}
+    # 压缩窗口默认 auto（凭证未配置、环境变量未设）：由 CLI 按模型真实窗口自适应
+    assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "auto"
+    # 上下文窗口未配置时不注入，交给 CLI/模型默认
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in options.env
     # CLI stdout 单条 NDJSON 行的缓冲上限：默认 1 MiB 会被附图请求的回放副本撞穿
     assert options.max_buffer_size == CLI_STDOUT_MAX_BUFFER_BYTES == 32 * 1024 * 1024
     # 会话状态帧：CLI 欠后续轮次时一直报 running，会话层据此保护会话不被断开
@@ -464,7 +467,7 @@ class TestAutocompactWindow:
         from server.agent_runtime.options_assembler import _resolve_autocompact_window
 
         monkeypatch.delenv("ARCREEL_AUTOCOMPACT_WINDOW", raising=False)
-        assert _resolve_autocompact_window() == "300000"
+        assert _resolve_autocompact_window() == "auto"
 
     def test_accepts_valid_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from server.agent_runtime.options_assembler import _resolve_autocompact_window
@@ -483,4 +486,52 @@ class TestAutocompactWindow:
         from server.agent_runtime.options_assembler import _resolve_autocompact_window
 
         monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", bad)
-        assert _resolve_autocompact_window() == "300000"
+        assert _resolve_autocompact_window() == "auto"
+
+    def test_credential_value_wins_over_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", "500000")
+        assert _resolve_autocompact_window(700_000) == "700000"
+
+    def test_invalid_credential_falls_through_to_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", "500000")
+        assert _resolve_autocompact_window(50_000) == "500000"
+
+
+@pytest.mark.asyncio
+async def test_build_uses_credential_window_overrides(tmp_path: Path) -> None:
+    """凭证配置了上下文窗口与压缩窗口时，按凭证值注入 env，覆盖默认 300k。"""
+    from server.agent_runtime.options_assembler import AgentEnv
+
+    async def loader() -> AgentEnv:
+        return AgentEnv(
+            {"ANTHROPIC_API_KEY": "sk"},
+            agent_pricing=AgentPricing(),
+            context_window=1_000_000,
+            auto_compact_window=500_000,
+        )
+
+    options = await _make_assembler(tmp_path, provider_env_loader=loader).build("demo")
+    assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "500000"
+    assert options.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1000000"
+
+
+@pytest.mark.asyncio
+async def test_build_ignores_invalid_credential_windows(tmp_path: Path) -> None:
+    """凭证窗口越界时压缩窗口回落默认 300k，上下文窗口不注入。"""
+    from server.agent_runtime.options_assembler import AgentEnv
+
+    async def loader() -> AgentEnv:
+        return AgentEnv(
+            {"ANTHROPIC_API_KEY": "sk"},
+            agent_pricing=AgentPricing(),
+            context_window=0,
+            auto_compact_window=50_000,
+        )
+
+    options = await _make_assembler(tmp_path, provider_env_loader=loader).build("demo")
+    assert options.env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "auto"
+    assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in options.env

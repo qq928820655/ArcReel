@@ -814,3 +814,55 @@ describe("AddCredentialModal 模型下拉回退", () => {
     expect(screen.getByLabelText(/代理地址/).closest(".font-mono")).toBeNull();
   });
 });
+
+describe("AddCredentialModal window overrides", () => {
+  it("submits context_window and auto_compact_window when filled", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AddCredentialModal
+        open
+        presets={presets}
+        customSentinelId="__custom__"
+        onSubmit={onSubmit}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /DeepSeek/i }));
+    fireEvent.change(screen.getByLabelText("密钥"), { target: { value: "sk-test" } });
+    fireEvent.change(screen.getByLabelText(/上下文窗口|Context window/i), {
+      target: { value: "200000" },
+    });
+    fireEvent.change(screen.getByLabelText(/自动压缩窗口|Auto-compact window/i), {
+      target: { value: "180000" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /add|添加|confirm/i }));
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          context_window: 200000,
+          auto_compact_window: 180000,
+        }),
+      ),
+    );
+  });
+
+  it("omits window fields when left blank", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AddCredentialModal
+        open
+        presets={presets}
+        customSentinelId="__custom__"
+        onSubmit={onSubmit}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /DeepSeek/i }));
+    fireEvent.change(screen.getByLabelText("密钥"), { target: { value: "sk-test" } });
+    fireEvent.click(screen.getByRole("button", { name: /add|添加|confirm/i }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled());
+    const payload = onSubmit.mock.calls[0][0];
+    expect(payload.context_window).toBeUndefined();
+    expect(payload.auto_compact_window).toBeUndefined();
+  });
+});

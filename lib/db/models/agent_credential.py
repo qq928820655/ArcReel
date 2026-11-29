@@ -6,7 +6,7 @@ ProviderCredential 同模式)。
 
 from __future__ import annotations
 
-from sqlalchemy import JSON, Boolean, Float, Index, String, Text, text
+from sqlalchemy import JSON, Boolean, Float, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from lib.db.base import DEFAULT_USER_ID, Base, TimestampMixin
@@ -39,6 +39,11 @@ class AgentAnthropicCredential(TimestampMixin, Base):
     sonnet_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     opus_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     subagent_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 模型物理上下文窗口（token）。留空 = 交给 CLI/模型默认。仅作声明：真正生效还取决于上游模型
+    # 是否支持该窗口（如 Anthropic 官方 Sonnet 4/4.5 的 1M beta）；第三方中转可能忽略。
+    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 自动压缩窗口（token）。留空 = 回落环境变量 ARCREEL_AUTOCOMPACT_WINDOW / 默认 300k。
+    auto_compact_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Agent 凭证倍率（docs/adr/0100、0102）：乘在经这条凭证的每次 Agent 调用的参考费用上，只此一级；为 0 时记 0。
     multiplier: Mapped[float] = mapped_column(Float, nullable=False, default=1.0, server_default=text("1"))

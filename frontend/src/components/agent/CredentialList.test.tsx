@@ -17,6 +17,8 @@ const mockCred = (overrides: Partial<AgentCredential> = {}): AgentCredential => 
   sonnet_model: null,
   opus_model: null,
   subagent_model: null,
+  context_window: null,
+  auto_compact_window: null,
   multiplier: 1,
   tiers: [],
   is_active: false,

@@ -691,3 +691,46 @@ async def test_test_credential_uses_stored(agent_config_client, monkeypatch) -> 
     kwargs = fake.await_args.kwargs
     assert kwargs["api_key"] == "sk-stored"
     assert kwargs["preset_id"] == "deepseek"
+
+
+@pytest.mark.asyncio
+async def test_create_with_window_overrides(agent_config_client) -> None:
+    """创建时带上上下文窗口与自动压缩窗口，响应与更新后都能读回。"""
+    body = {
+        "preset_id": "__custom__",
+        "display_name": "Proxy",
+        "base_url": "https://proxy.example.com/anthropic",
+        "api_key": "sk",
+        "model": "deepseek-v4.1-flash",
+        "context_window": 200000,
+        "auto_compact_window": 180000,
+    }
+    resp = await agent_config_client.post("/api/v1/agent/credentials", json=body)
+    assert resp.status_code == 201, resp.text
+    data = resp.json()
+    assert data["context_window"] == 200000
+    assert data["auto_compact_window"] == 180000
+
+    # 显式 null 清空覆盖
+    resp = await agent_config_client.patch(
+        f"/api/v1/agent/credentials/{data['id']}",
+        json={"context_window": None, "auto_compact_window": None},
+    )
+    assert resp.status_code == 200, resp.text
+    cleared = resp.json()
+    assert cleared["context_window"] is None
+    assert cleared["auto_compact_window"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_out_of_range_auto_compact(agent_config_client) -> None:
+    """自动压缩窗口超出 CLI 认可范围（100000–1000000）时 422。"""
+    body = {
+        "preset_id": "__custom__",
+        "display_name": "Proxy",
+        "base_url": "https://proxy.example.com/anthropic",
+        "api_key": "sk",
+        "auto_compact_window": 50_000,
+    }
+    resp = await agent_config_client.post("/api/v1/agent/credentials", json=body)
+    assert resp.status_code == 422

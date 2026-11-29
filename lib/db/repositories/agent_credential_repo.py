@@ -31,6 +31,8 @@ class AgentCredentialRepository(BaseRepository):
         opus_model: str | None = None,
         subagent_model: str | None = None,
         multiplier: float = 1.0,
+        context_window: int | None = None,
+        auto_compact_window: int | None = None,
         tier_bindings: Mapping[Tier, str] | None = None,
         user_id: str = DEFAULT_USER_ID,
     ) -> AgentAnthropicCredential:
@@ -46,6 +48,8 @@ class AgentCredentialRepository(BaseRepository):
             opus_model=opus_model,
             subagent_model=subagent_model,
             multiplier=multiplier,
+            context_window=context_window,
+            auto_compact_window=auto_compact_window,
             tier_bindings=dict(tier_bindings) if tier_bindings else None,
             is_active=False,
         )

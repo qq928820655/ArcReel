@@ -297,6 +297,8 @@ export function AddCredentialModal({
     !form.baseUrl.trim() ||
     baseUrlRejected ||
     form.multiplierInvalid ||
+    form.contextWindowInvalid ||
+    form.autoCompactWindowInvalid ||
     (mode === "edit" && !form.isDirty(initial));
 
   const closeUnlessSubmitting = (nextOpen: boolean) => {
@@ -565,6 +567,45 @@ export function AddCredentialModal({
                 {form.multiplierInvalid ? t("cred_multiplier_invalid") : t("cred_multiplier_help")}
               </p>
             </Field>
+
+            <div className="@container grid gap-4 @md:grid-cols-2">
+              <Field label={t("cred_context_window_label")} htmlFor="cred-context-window">
+                <Input
+                  id="cred-context-window"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder="200000"
+                  value={form.contextWindowText}
+                  onChange={(e) => form.setContextWindowText(e.target.value)}
+                  aria-invalid={form.contextWindowInvalid}
+                  aria-describedby="cred-context-window-hint"
+                />
+                <p
+                  id="cred-context-window-hint"
+                  className={form.contextWindowInvalid ? "text-xs text-warn" : "text-xs text-muted-foreground"}
+                >
+                  {form.contextWindowInvalid ? t("cred_window_invalid") : t("cred_context_window_help")}
+                </p>
+              </Field>
+              <Field label={t("cred_auto_compact_window_label")} htmlFor="cred-auto-compact-window">
+                <Input
+                  id="cred-auto-compact-window"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  placeholder={t("cred_auto_compact_window_placeholder")}
+                  value={form.autoCompactWindowText}
+                  onChange={(e) => form.setAutoCompactWindowText(e.target.value)}
+                  aria-invalid={form.autoCompactWindowInvalid}
+                  aria-describedby="cred-auto-compact-window-hint"
+                />
+                <p
+                  id="cred-auto-compact-window-hint"
+                  className={form.autoCompactWindowInvalid ? "text-xs text-warn" : "text-xs text-muted-foreground"}
+                >
+                  {form.autoCompactWindowInvalid ? t("cred_window_invalid") : t("cred_auto_compact_window_help")}
+                </p>
+              </Field>
+            </div>
 
             {selected?.notes && (
               <p className="rounded-lg border border-border bg-muted/50 px-3 py-2 text-sm text-subtle-foreground">
