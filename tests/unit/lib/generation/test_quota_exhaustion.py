@@ -8,6 +8,7 @@ import pytest
 from lib.generation.quota_exhaustion import (
     classify_network_unreachable,
     classify_quota_exhaustion,
+    classify_rate_limited,
     is_rate_limited,
 )
 
@@ -185,6 +186,59 @@ def test_cause_chain_cycle_does_not_hang():
     first.__cause__ = second
     second.__cause__ = first
     assert classify_quota_exhaustion(first) is False
+
+
+# ---------------------------------------------------------------------------
+# 限流
+# ---------------------------------------------------------------------------
+
+
+def test_bare_429_is_rate_limited():
+    assert classify_rate_limited(_http_error(429, "")) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "rate limit exceeded",
+        "too many requests",
+        "Rate_Limited",
+        "疑似 IP 限流/风控",
+        "请求过于频繁",
+        "触发频控",
+    ],
+)
+def test_rate_limit_keywords_with_any_status(body):
+    assert classify_rate_limited(_http_error(400, body)) is True
+    assert classify_rate_limited(RuntimeError(body)) is True
+
+
+def test_daily_quota_is_not_rate_limited():
+    # 日配额耗尽归额度维度，不算限流，避免同一次失败推进两套 streak。
+    assert classify_rate_limited(RuntimeError("没有可用账号：今日已达上限 8/8，明日重置")) is False
+    assert classify_rate_limited(RuntimeError("号池无可用账号")) is False
+    assert classify_rate_limited(_http_error(429, "QuotaExhausted")) is False
+
+
+def test_account_rate_limit_with_daily_cap_is_rate_limited():
+    # 正文只带「限流」而无额度关键词：按限流处理，等一会或换源可继续。
+    assert classify_rate_limited(RuntimeError("账号限流，Dola 每日视频上限")) is True
+
+
+def test_rate_limit_excludes_5xx():
+    assert classify_rate_limited(_http_error(500, "rate limit service down")) is False
+
+
+def test_rate_limited_detected_through_cause_chain():
+    outer = RuntimeError("submit failed")
+    outer.__cause__ = _http_error(429, "")
+    assert classify_rate_limited(outer) is True
+
+
+def test_rate_limited_ignores_none_and_unrelated():
+    assert classify_rate_limited(None) is False
+    assert classify_rate_limited(_http_error(400, "content policy violation")) is False
+    assert classify_rate_limited(RuntimeError("something else")) is False
 
 
 # ---------------------------------------------------------------------------

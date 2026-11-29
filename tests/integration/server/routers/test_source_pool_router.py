@@ -182,3 +182,80 @@ def test_writes_reload_worker_pool_table(pool_app):
 def test_capabilities_view_404_for_unknown_pool(pool_app):
     resp = pool_app.get("/api/v1/system/source-pools/99999/capabilities")
     assert resp.status_code == 404
+
+
+def test_availability_lists_members_with_state(pool_app, db_factory):
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    pool_id = created["id"]
+
+    resp = pool_app.get(f"/api/v1/system/source-pools/{pool_id}/availability")
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["provider_id"] == VEO[0]
+    assert row["available"] is True
+    assert row["unavailable_reason"] is None
+    assert row["rate_limit_streak"] == 0
+
+
+def test_availability_marks_rate_limited_member_unavailable(pool_app, db_factory):
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    pool_id = created["id"]
+
+    async def _seed() -> None:
+        async with db_factory() as session:
+            await source_pool.SourcePoolRepository(session).upsert_availability(
+                provider_id=VEO[0],
+                media_type="video",
+                quota_streak=0,
+                network_streak=0,
+                rate_limit_streak=3,
+                last_reset_on=None,
+            )
+            await session.commit()
+
+    import asyncio
+
+    asyncio.run(_seed())
+
+    rows = pool_app.get(f"/api/v1/system/source-pools/{pool_id}/availability").json()
+    row = rows[0]
+    assert row["available"] is False
+    assert row["unavailable_reason"] == "rate_limit"
+    assert row["rate_limit_streak"] == 3
+
+
+def test_reset_member_availability_clears_streaks(pool_app, db_factory):
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    pool_id = created["id"]
+
+    async def _seed() -> None:
+        async with db_factory() as session:
+            await source_pool.SourcePoolRepository(session).upsert_availability(
+                provider_id=VEO[0],
+                media_type="video",
+                quota_streak=2,
+                network_streak=0,
+                rate_limit_streak=3,
+                last_reset_on=None,
+            )
+            await session.commit()
+
+    import asyncio
+
+    asyncio.run(_seed())
+
+    resp = pool_app.post(f"/api/v1/system/source-pools/{pool_id}/availability/{VEO[0]}/reset")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"reset": True}
+
+    rows = pool_app.get(f"/api/v1/system/source-pools/{pool_id}/availability").json()
+    assert rows[0]["available"] is True
+    assert rows[0]["quota_streak"] == 0
+    assert rows[0]["rate_limit_streak"] == 0
+
+
+def test_availability_404_for_unknown_pool(pool_app):
+    resp = pool_app.get("/api/v1/system/source-pools/99999/availability")
+    assert resp.status_code == 404

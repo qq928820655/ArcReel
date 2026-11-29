@@ -23,6 +23,9 @@ POOL_MODEL_ID = "aggregate"
 #: 池成员可用态与多源优先级共用同一套阈值语义（见 ADR 0121）。
 QUOTA_STREAK_THRESHOLD = 2
 NETWORK_STREAK_THRESHOLD = 5
+#: 连续几次限流才把成员判为当天不可用。限流多是「此刻请求太密」，比额度更易偶发，故阈值取得更宽；
+#: 连续多次仍撞同一堵墙才认定该源此刻不可用，避免一次突发限流就把排好的源踢出当天。
+RATE_LIMIT_STREAK_THRESHOLD = 3
 
 
 def make_pool_provider_id(pool_id: int) -> str:
@@ -64,42 +67,62 @@ class MemberAvailability:
 
     quota_streak: int = 0
     network_streak: int = 0
+    rate_limit_streak: int = 0
 
 
 def advance_member_state(
     *,
     quota_streak: int,
     network_streak: int,
+    rate_limit_streak: int = 0,
     quota_exhausted: bool,
     network_unreachable: bool,
+    rate_limited: bool = False,
     succeeded: bool,
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
-) -> tuple[int, int]:
-    """按一次任务结果推进成员的两个 streak，返回 ``(quota_streak, network_streak)``。
+    rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
+) -> tuple[int, int, int]:
+    """按一次任务结果推进成员的三个 streak，返回 ``(quota_streak, network_streak, rate_limit_streak)``。
 
     与 ``source_priority.advance`` 同一套规则，但**不换行**——池里没有「下一行」，只有「这个成员
     今天还能不能用」：
 
-    - 成功：两个计数清零。
-    - 额度不足 / 网络不可达：各自 +1，分开计数。
-    - 任一达到阈值即把两个计数一起清零（当天视为不可用，明日重置时恢复）。
+    - 成功：三个计数清零。
+    - 额度不足 / 网络不可达 / 限流：各自 +1，分开计数。
+    - 任一达到各自阈值即视为当天不可用：**streak 保持不降**（供 :func:`is_member_unavailable`
+      判定），直到次日零点重置。这一点与 ``source_priority.advance`` 不同——那里达阈值是「换行」
+      并清零，池里没有下一行，靠 streak 本身表达「不可用」，清零会让判定失效。
     - 其他失败：都不动。
     """
     if succeeded:
-        return 0, 0
+        return 0, 0, 0
     next_quota = quota_streak + 1 if quota_exhausted else quota_streak
     next_network = network_streak + 1 if network_unreachable else network_streak
-    if next_quota >= QUOTA_STREAK_THRESHOLD or next_network >= network_threshold:
-        # 达到阈值：当天不再用这个成员，计数清零（明日重置时连同可用态一起恢复）。
-        return 0, 0
-    return next_quota, next_network
+    next_rate = rate_limit_streak + 1 if rate_limited else rate_limit_streak
+    # 各计数钳到各自阈值并保持：达到即表达「当天不可用」，超过阈值没有额外语义，且次日重置会统一
+    # 清零。用 min 而非 max——max 会让重复失败把 streak 推到阈值之上，is_member_unavailable 仍成立
+    # 但数值失真；钳住后各维度互不影响（未触发维度保留真实值）。
+    return (
+        min(next_quota, QUOTA_STREAK_THRESHOLD),
+        min(next_network, network_threshold),
+        min(next_rate, rate_limit_threshold),
+    )
 
 
 def is_member_unavailable(
-    *, quota_streak: int, network_streak: int, network_threshold: int = NETWORK_STREAK_THRESHOLD
+    *,
+    quota_streak: int,
+    network_streak: int,
+    rate_limit_streak: int = 0,
+    network_threshold: int = NETWORK_STREAK_THRESHOLD,
+    rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
 ) -> bool:
-    """成员是否当天不可用：任一 streak 达到阈值。"""
-    return quota_streak >= QUOTA_STREAK_THRESHOLD or network_streak >= network_threshold
+    """成员是否当天不可用：任一 streak 达到各自阈值。"""
+    return (
+        quota_streak >= QUOTA_STREAK_THRESHOLD
+        or network_streak >= network_threshold
+        or rate_limit_streak >= rate_limit_threshold
+    )
 
 
 def pick_member(
@@ -109,6 +132,7 @@ def pick_member(
     occupied: dict[str, int],
     capacity: dict[str, int],
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
+    rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
 ) -> PoolMember | None:
     """在成员里选一个可分配者：剔除当天不可用与占用已满的，取占用最少者；平局取 position 小者。
 
@@ -122,7 +146,11 @@ def pick_member(
     for member in sorted(members, key=lambda m: m.position):
         state = availability.get(member.provider_id)
         if state is not None and is_member_unavailable(
-            quota_streak=state.quota_streak, network_streak=state.network_streak, network_threshold=network_threshold
+            quota_streak=state.quota_streak,
+            network_streak=state.network_streak,
+            rate_limit_streak=state.rate_limit_streak,
+            network_threshold=network_threshold,
+            rate_limit_threshold=rate_limit_threshold,
         ):
             continue
         cap = capacity.get(member.provider_id, 0)
@@ -144,8 +172,9 @@ def has_any_available_member(
     availability: dict[str, MemberAvailability],
     capacity: dict[str, int],
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
+    rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
 ) -> bool:
-    """池里是否还有「当天可用且供应商支持视频」的成员——不看占用，只看是否全被额度/网络/下线排除。
+    """池里是否还有「当天可用且供应商支持视频」的成员——不看占用，只看是否全被额度/网络/限流/下线排除。
 
     worker 用它区分两种「现在分配不出来」：还有可用成员只是都占满了（应等容量、保持 queued），
     还是全部成员当天都不可用（继续等没有意义）。纯内存。
@@ -153,7 +182,11 @@ def has_any_available_member(
     for member in members:
         state = availability.get(member.provider_id)
         if state is not None and is_member_unavailable(
-            quota_streak=state.quota_streak, network_streak=state.network_streak, network_threshold=network_threshold
+            quota_streak=state.quota_streak,
+            network_streak=state.network_streak,
+            rate_limit_streak=state.rate_limit_streak,
+            network_threshold=network_threshold,
+            rate_limit_threshold=rate_limit_threshold,
         ):
             continue
         if capacity.get(member.provider_id, 0) > 0:

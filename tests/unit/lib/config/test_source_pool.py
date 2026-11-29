@@ -7,6 +7,7 @@ import pytest
 from lib.config.source_pool import (
     NETWORK_STREAK_THRESHOLD,
     QUOTA_STREAK_THRESHOLD,
+    RATE_LIMIT_STREAK_THRESHOLD,
     MemberAvailability,
     PoolMember,
     advance_member_state,
@@ -41,45 +42,117 @@ class TestPoolIdentity:
 
 
 class TestAdvanceMemberState:
-    def test_success_clears_both(self):
+    def test_success_clears_all(self):
         assert advance_member_state(
-            quota_streak=1, network_streak=3, quota_exhausted=False, network_unreachable=False, succeeded=True
-        ) == (0, 0)
+            quota_streak=1,
+            network_streak=3,
+            rate_limit_streak=2,
+            quota_exhausted=False,
+            network_unreachable=False,
+            succeeded=True,
+        ) == (0, 0, 0)
 
-    def test_quota_increments_until_threshold_then_clears(self):
-        q, n = 0, 0
+    def test_quota_increments_then_clamps_at_threshold(self):
+        q, n, r = 0, 0, 0
         for _ in range(QUOTA_STREAK_THRESHOLD - 1):
-            q, n = advance_member_state(
-                quota_streak=q, network_streak=n, quota_exhausted=True, network_unreachable=False, succeeded=False
+            q, n, r = advance_member_state(
+                quota_streak=q,
+                network_streak=n,
+                rate_limit_streak=r,
+                quota_exhausted=True,
+                network_unreachable=False,
+                succeeded=False,
             )
         assert q == QUOTA_STREAK_THRESHOLD - 1
-        # 再失败一次达到阈值：两个计数一起清零（当天不可用由阈值判定）
-        q, n = advance_member_state(
-            quota_streak=q, network_streak=n, quota_exhausted=True, network_unreachable=False, succeeded=False
+        # 达到阈值后钳到阈值并保持：池里没有「下一行」，靠 streak 本身表达当天不可用。
+        q, n, r = advance_member_state(
+            quota_streak=q,
+            network_streak=n,
+            rate_limit_streak=r,
+            quota_exhausted=True,
+            network_unreachable=False,
+            succeeded=False,
         )
-        assert (q, n) == (0, 0)
+        assert q == QUOTA_STREAK_THRESHOLD
+        # 再失败也不清零，保持可用判定直到次日重置
+        q2, _, _ = advance_member_state(
+            quota_streak=q,
+            network_streak=n,
+            rate_limit_streak=r,
+            quota_exhausted=True,
+            network_unreachable=False,
+            succeeded=False,
+        )
+        assert q2 == QUOTA_STREAK_THRESHOLD
+        assert is_member_unavailable(quota_streak=q2, network_streak=0) is True
 
     def test_network_uses_its_own_threshold(self):
-        q, n = 0, 0
+        q, n, r = 0, 0, 0
         for _ in range(NETWORK_STREAK_THRESHOLD - 1):
-            q, n = advance_member_state(
-                quota_streak=q, network_streak=n, quota_exhausted=False, network_unreachable=True, succeeded=False
+            q, n, r = advance_member_state(
+                quota_streak=q,
+                network_streak=n,
+                rate_limit_streak=r,
+                quota_exhausted=False,
+                network_unreachable=True,
+                succeeded=False,
             )
         assert n == NETWORK_STREAK_THRESHOLD - 1
-        q, n = advance_member_state(
-            quota_streak=q, network_streak=n, quota_exhausted=False, network_unreachable=True, succeeded=False
+        q, n, r = advance_member_state(
+            quota_streak=q,
+            network_streak=n,
+            rate_limit_streak=r,
+            quota_exhausted=False,
+            network_unreachable=True,
+            succeeded=False,
         )
-        assert (q, n) == (0, 0)
+        assert n == NETWORK_STREAK_THRESHOLD
+
+    def test_rate_limit_uses_its_own_threshold(self):
+        q, n, r = 0, 0, 0
+        for _ in range(RATE_LIMIT_STREAK_THRESHOLD - 1):
+            q, n, r = advance_member_state(
+                quota_streak=q,
+                network_streak=n,
+                rate_limit_streak=r,
+                quota_exhausted=False,
+                network_unreachable=False,
+                rate_limited=True,
+                succeeded=False,
+            )
+        assert r == RATE_LIMIT_STREAK_THRESHOLD - 1
+        assert q == 0
+        assert n == 0
+        q, n, r = advance_member_state(
+            quota_streak=q,
+            network_streak=n,
+            rate_limit_streak=r,
+            quota_exhausted=False,
+            network_unreachable=False,
+            rate_limited=True,
+            succeeded=False,
+        )
+        assert r == RATE_LIMIT_STREAK_THRESHOLD
+        assert is_member_unavailable(quota_streak=0, network_streak=0, rate_limit_streak=r) is True
 
     def test_unrelated_failure_keeps_streaks(self):
         assert advance_member_state(
-            quota_streak=1, network_streak=2, quota_exhausted=False, network_unreachable=False, succeeded=False
-        ) == (1, 2)
+            quota_streak=1,
+            network_streak=2,
+            rate_limit_streak=1,
+            quota_exhausted=False,
+            network_unreachable=False,
+            succeeded=False,
+        ) == (1, 2, 1)
 
-    def test_is_member_unavailable_by_either_threshold(self):
+    def test_is_member_unavailable_by_any_threshold(self):
         assert is_member_unavailable(quota_streak=QUOTA_STREAK_THRESHOLD, network_streak=0) is True
         assert is_member_unavailable(quota_streak=0, network_streak=NETWORK_STREAK_THRESHOLD) is True
-        assert is_member_unavailable(quota_streak=1, network_streak=4) is False
+        assert (
+            is_member_unavailable(quota_streak=0, network_streak=0, rate_limit_streak=RATE_LIMIT_STREAK_THRESHOLD)
+            is True
+        )
+        assert is_member_unavailable(quota_streak=1, network_streak=4, rate_limit_streak=2) is False
 
 
 def _members(*specs: tuple[int, str, str]) -> tuple[PoolMember, ...]:
@@ -132,11 +205,32 @@ class TestPickMember:
         chosen = pick_member(members, availability={}, occupied={"a": 3, "b": 3}, capacity={"a": 3, "b": 3})
         assert chosen is None
 
+    def test_skips_rate_limited_member(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(rate_limit_streak=RATE_LIMIT_STREAK_THRESHOLD)},
+            occupied={"a": 0, "b": 1},
+            capacity={"a": 3, "b": 3},
+        )
+        assert chosen is not None
+        assert chosen.provider_id == "b"
+
     def test_returns_none_when_all_unavailable(self):
         members = _members((0, "a", "m"))
         chosen = pick_member(
             members,
             availability={"a": MemberAvailability(network_streak=NETWORK_STREAK_THRESHOLD)},
+            occupied={"a": 0},
+            capacity={"a": 3},
+        )
+        assert chosen is None
+
+    def test_returns_none_when_all_rate_limited(self):
+        members = _members((0, "a", "m"))
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(rate_limit_streak=RATE_LIMIT_STREAK_THRESHOLD)},
             occupied={"a": 0},
             capacity={"a": 3},
         )
@@ -169,3 +263,17 @@ class TestHasAnyAvailableMember:
     def test_false_when_all_unsupported(self):
         members = _members((0, "a", "m"))
         assert has_any_available_member(members, availability={}, capacity={"a": 0}) is False
+
+    def test_false_when_all_rate_limited(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        assert (
+            has_any_available_member(
+                members,
+                availability={
+                    "a": MemberAvailability(rate_limit_streak=RATE_LIMIT_STREAK_THRESHOLD),
+                    "b": MemberAvailability(rate_limit_streak=RATE_LIMIT_STREAK_THRESHOLD),
+                },
+                capacity={"a": 3, "b": 3},
+            )
+            is False
+        )

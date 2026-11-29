@@ -74,6 +74,7 @@ class ProviderAvailabilityState(Base):
     media_type: Mapped[str] = mapped_column(String(16), primary_key=True)
     quota_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     network_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    rate_limit_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_reset_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

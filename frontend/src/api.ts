@@ -55,6 +55,7 @@ import type {
   VideoSourcePool,
   VideoSourcePoolInput,
   SourcePoolTaskPage,
+  PoolMemberAvailability,
   SourcePoolCapabilities,
   ApiKeyInfo,
   AssetLibraryAccount,
@@ -688,6 +689,24 @@ class API {
     if (params.pageSize !== undefined) query.set("page_size", String(params.pageSize));
     const qs = query.toString();
     return this.request(`/system/source-pools/monitor${qs ? `?${qs}` : ""}`, { signal: options.signal });
+  }
+
+  /** 汇总源成员当天的可用态（额度/网络/限流 streak）。 */
+  static async getSourcePoolAvailability(
+    id: number,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<PoolMemberAvailability[]> {
+    return this.request(`/system/source-pools/${id}/availability`, { signal: options.signal });
+  }
+
+  /** 手动恢复某成员：清零当天可用态，让被限流/额度标记的源立即重新参与分配。 */
+  static async resetSourcePoolMemberAvailability(
+    id: number,
+    providerId: string,
+  ): Promise<{ reset: boolean }> {
+    return this.request(`/system/source-pools/${id}/availability/${encodeURIComponent(providerId)}/reset`, {
+      method: "POST",
+    });
   }
 
   // ==================== 项目管理 ====================

@@ -323,6 +323,89 @@ async def monitor_source_pool_tasks(
     )
 
 
+class PoolMemberAvailabilityView(BaseModel):
+    """池成员的当天可用态：三个 streak 与「是否已被判为不可用」。
+
+    不可用是额度/网络/限流任一达到各自阈值的结果；``unavailable_reason`` 给出命中的维度，
+    供前端在监控页标出「为什么这个成员今天没被分配」并决定是否手动恢复。
+    """
+
+    provider_id: str
+    quota_streak: int
+    network_streak: int
+    rate_limit_streak: int
+    available: bool
+    unavailable_reason: str | None = None
+
+
+def _availability_reason(quota_streak: int, network_streak: int, rate_limit_streak: int) -> str | None:
+    """命中的不可用维度（额度优先于限流优先于网络），未命中返回 None。"""
+    from lib.config.source_pool import (
+        NETWORK_STREAK_THRESHOLD,
+        QUOTA_STREAK_THRESHOLD,
+        RATE_LIMIT_STREAK_THRESHOLD,
+    )
+
+    if quota_streak >= QUOTA_STREAK_THRESHOLD:
+        return "quota"
+    if rate_limit_streak >= RATE_LIMIT_STREAK_THRESHOLD:
+        return "rate_limit"
+    if network_streak >= NETWORK_STREAK_THRESHOLD:
+        return "network"
+    return None
+
+
+@router.get("/system/source-pools/{pool_id}/availability", response_model=list[PoolMemberAvailabilityView])
+async def get_pool_availability(
+    pool_id: int, session: AsyncSession = Depends(get_async_session)
+) -> list[PoolMemberAvailabilityView]:
+    """列出该池每个成员当天的可用态。读 ``provider_availability_state``（媒体类型固定 video）。"""
+    from lib.config.source_pool import is_member_unavailable
+
+    repo = SourcePoolRepository(session)
+    pool = await repo.get_pool(pool_id)
+    if pool is None:
+        raise NotFoundError("source_pool_not_found", pool_id=pool_id)
+    members = await repo.list_members(pool_id)
+    rows = {row.provider_id: row for row in await repo.list_availability("video")}
+    views: list[PoolMemberAvailabilityView] = []
+    for member in members:
+        row = rows.get(member.provider_id)
+        quota = row.quota_streak if row is not None else 0
+        network = row.network_streak if row is not None else 0
+        rate = row.rate_limit_streak if row is not None else 0
+        views.append(
+            PoolMemberAvailabilityView(
+                provider_id=member.provider_id,
+                quota_streak=quota,
+                network_streak=network,
+                rate_limit_streak=rate,
+                available=not is_member_unavailable(quota_streak=quota, network_streak=network, rate_limit_streak=rate),
+                unavailable_reason=_availability_reason(quota, network, rate),
+            )
+        )
+    return views
+
+
+@router.post("/system/source-pools/{pool_id}/availability/{provider_id}/reset")
+async def reset_pool_member_availability(
+    pool_id: int,
+    provider_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, bool]:
+    """手动把某成员的当天可用态清零（额度/网络/限流 streak 全归零），让被限流或额度标记的源
+    立即重新参与分配——限流解除后不必等到次日重置。清库后 reload worker 内存池表使生效。"""
+    repo = SourcePoolRepository(session)
+    pool = await repo.get_pool(pool_id)
+    if pool is None:
+        raise NotFoundError("source_pool_not_found", pool_id=pool_id)
+    cleared = await repo.clear_availability(provider_id=provider_id, media_type="video")
+    await session.commit()
+    await _reload_worker_pools(request)
+    return {"reset": cleared}
+
+
 def _pool_task_view(item: dict) -> PoolTaskView:
     return PoolTaskView(
         task_id=item["task_id"],

@@ -624,7 +624,11 @@ class GenerationWorker:
         self._pools.replace(
             members={pid: tuple(sorted(ms, key=lambda m: m.position)) for pid, ms in members.items()},
             availability={
-                row.provider_id: MemberAvailability(quota_streak=row.quota_streak, network_streak=row.network_streak)
+                row.provider_id: MemberAvailability(
+                    quota_streak=row.quota_streak,
+                    network_streak=row.network_streak,
+                    rate_limit_streak=row.rate_limit_streak,
+                )
                 for row in availability_rows
             },
         )

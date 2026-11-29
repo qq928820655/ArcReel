@@ -123,6 +123,63 @@ class TestAvailabilityRepo:
         changed = await repo.reset_availability_before(media_type="video", today=date(2026, 1, 1))
         assert changed == 0
 
+    async def test_upsert_persists_rate_limit_streak(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            rate_limit_streak=3,
+            last_reset_on=None,
+        )
+        await db_session.commit()
+
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.rate_limit_streak == 3
+
+    async def test_reset_clears_rate_limit_streak(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            rate_limit_streak=3,
+            last_reset_on=None,
+        )
+        await db_session.commit()
+
+        changed = await repo.reset_availability_before(media_type="video", today=date(2026, 1, 1))
+        await db_session.commit()
+        assert changed == 1
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.rate_limit_streak == 0
+
+    async def test_clear_availability_zeroes_all_streaks(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=2,
+            network_streak=5,
+            rate_limit_streak=3,
+            last_reset_on=date(2026, 1, 1),
+        )
+        await db_session.commit()
+
+        assert await repo.clear_availability(provider_id="custom-2", media_type="video") is True
+        await db_session.commit()
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert (row.quota_streak, row.network_streak, row.rate_limit_streak) == (0, 0, 0)
+
+    async def test_clear_availability_missing_row_returns_false(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        assert await repo.clear_availability(provider_id="custom-404", media_type="video") is False
+
 
 @pytest.mark.asyncio
 class TestPoolTaskMonitor:

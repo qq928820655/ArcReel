@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, ChevronRight, Loader2, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, RefreshCw, RotateCcw } from "lucide-react";
 
 import { API } from "@/api";
 import { Badge } from "@/components/ui/badge";
@@ -9,7 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useDisplayNames } from "@/hooks/useDisplayNames";
 import type { CustomProviderInfo } from "@/types/custom-provider";
 import type { ProviderInfo } from "@/types/provider";
-import type { SourcePoolTask, VideoSourcePool } from "@/types/system";
+import type { PoolMemberAvailability, SourcePoolTask, VideoSourcePool } from "@/types/system";
 import { errMsg } from "@/utils/async";
 import { getCustomProviderModels, getProviderModels } from "@/utils/provider-models";
 
@@ -55,6 +55,8 @@ export function SourcePoolMonitorSection() {
   const [error, setError] = useState<string | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [customProviders, setCustomProviders] = useState<CustomProviderInfo[]>([]);
+  const [availability, setAvailability] = useState<Record<number, PoolMemberAvailability[]>>({});
+  const [resetting, setResetting] = useState<string | null>(null);
   const { providerNames, modelNames } = useDisplayNames(providers, customProviders, null, null);
 
   const load = useCallback(async () => {
@@ -81,9 +83,23 @@ export function SourcePoolMonitorSection() {
     void load();
   }, [load]);
 
+  const loadAvailability = useCallback(async (poolList: VideoSourcePool[]) => {
+    const results = await Promise.all(
+      poolList.map((pool) =>
+        API.getSourcePoolAvailability(pool.id)
+          .then((rows) => [pool.id, rows] as const)
+          .catch(() => [pool.id, [] as PoolMemberAvailability[]] as const),
+      ),
+    );
+    setAvailability(Object.fromEntries(results));
+  }, []);
+
   useEffect(() => {
     void API.listSourcePools()
-      .then(setPools)
+      .then((next) => {
+        setPools(next);
+        void loadAvailability(next);
+      })
       .catch(() => setPools([]));
     void Promise.all([
       getProviderModels().catch(() => [] as ProviderInfo[]),
@@ -92,12 +108,42 @@ export function SourcePoolMonitorSection() {
       setProviders(nextProviders);
       setCustomProviders(nextCustom);
     });
-  }, []);
+  }, [loadAvailability]);
+
+  const handleReset = useCallback(
+    async (poolId: number, providerId: string) => {
+      const key = `${poolId}:${providerId}`;
+      setResetting(key);
+      try {
+        await API.resetSourcePoolMemberAvailability(poolId, providerId);
+        const rows = await API.getSourcePoolAvailability(poolId);
+        setAvailability((prev) => ({ ...prev, [poolId]: rows }));
+      } catch (err) {
+        setError(errMsg(err));
+      } finally {
+        setResetting(null);
+      }
+    },
+    [],
+  );
 
   const from = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const to = Math.min(page * PAGE_SIZE, total);
   const hasPrev = page > 1;
   const hasNext = to < total;
+
+  const reasonLabel = (reason: PoolMemberAvailability["unavailable_reason"]) => {
+    switch (reason) {
+      case "quota":
+        return t("source_pool_availability_reason_quota");
+      case "rate_limit":
+        return t("source_pool_availability_reason_rate_limit");
+      case "network":
+        return t("source_pool_availability_reason_network");
+      default:
+        return "—";
+    }
+  };
 
   const providerLabel = (providerId: string | null) =>
     providerId ? providerNames[providerId] || providerId : "—";
@@ -150,6 +196,69 @@ export function SourcePoolMonitorSection() {
       </div>
 
       {error ? <p className="text-sm text-destructive">{error}</p> : null}
+
+      <div className="flex flex-col gap-2 rounded-lg border border-border p-4">
+        <div className="flex flex-col gap-1">
+          <h3 className="text-sm font-medium">{t("source_pool_availability_title")}</h3>
+          <p className="text-xs text-muted-foreground">{t("source_pool_availability_desc")}</p>
+        </div>
+        {pools.length === 0 ? (
+          <p className="text-sm text-muted-foreground">{t("source_pool_availability_empty")}</p>
+        ) : (
+          pools
+            .filter((pool) => (availability[pool.id] ?? []).length > 0)
+            .map((pool) => (
+              <div key={pool.id} className="flex flex-col gap-1">
+                <span className="text-xs font-medium text-muted-foreground">{pool.name}</span>
+                <div className="relative overflow-x-auto rounded-md border border-border">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t("source_pool_availability_col_member")}</TableHead>
+                        <TableHead>{t("source_pool_availability_col_state")}</TableHead>
+                        <TableHead>{t("source_pool_availability_col_reason")}</TableHead>
+                        <TableHead>{t("source_pool_availability_col_action")}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {(availability[pool.id] ?? []).map((row) => {
+                        const key = `${pool.id}:${row.provider_id}`;
+                        return (
+                          <TableRow key={row.provider_id}>
+                            <TableCell>
+                              <span className="text-sm">{providerLabel(row.provider_id)}</span>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={row.available ? "default" : "destructive"}>
+                                {row.available
+                                  ? t("source_pool_availability_available")
+                                  : t("source_pool_availability_unavailable")}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <span className="text-xs text-muted-foreground">{reasonLabel(row.unavailable_reason)}</span>
+                            </TableCell>
+                            <TableCell>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={row.available || resetting === key}
+                                onClick={() => void handleReset(pool.id, row.provider_id)}
+                              >
+                                <RotateCcw aria-hidden />
+                                {t("source_pool_availability_reset")}
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            ))
+        )}
+      </div>
 
       {items === null ? (
         <div className="flex items-center gap-2 py-12 text-sm text-muted-foreground">

@@ -22,7 +22,11 @@ from lib.config.source_priority import (
     read_project_config,
     state_scope,
 )
-from lib.generation.quota_exhaustion import classify_network_unreachable, classify_quota_exhaustion
+from lib.generation.quota_exhaustion import (
+    classify_network_unreachable,
+    classify_quota_exhaustion,
+    classify_rate_limited,
+)
 from lib.project.project_manager import get_project_manager
 
 logger = logging.getLogger(__name__)
@@ -55,6 +59,7 @@ class TaskOutcome:
     succeeded: bool
     quota_exhausted: bool
     network_unreachable: bool
+    rate_limited: bool
 
 
 def task_outcome(
@@ -83,9 +88,11 @@ def task_outcome(
         project_name=project_name,
         provider_id=provider_id,
         succeeded=succeeded,
-        # 两类失败分开判定、分开计数：额度耗尽与网络不可达互不干扰。
+        # 三类失败分开判定、分开计数：额度耗尽、网络不可达、限流互不干扰。限流与额度互斥
+        # （classify_rate_limited 内部先排除额度），同一次失败不会同时推进两套 streak。
         quota_exhausted=failed and classify_quota_exhaustion(exc),
         network_unreachable=failed and classify_network_unreachable(exc),
+        rate_limited=failed and classify_rate_limited(exc),
     )
 
 
@@ -112,9 +119,9 @@ class SourcePriorityService:
         outcome = task_outcome(task, succeeded=succeeded, exc=exc, provider_id=provider_id)
         if outcome is None or outcome.media_type not in WIRED_MEDIA_TYPES:
             return
-        # 供应商可用态独立于多源优先级配置：额度/网络是账户级事实，汇总源展开也读它。先记一次，
+        # 供应商可用态独立于多源优先级配置：额度/网络/限流是账户级事实，汇总源展开也读它。先记一次，
         # 与是否配置了多源无关（失败时按阈值标记当天不可用，成功清零）。
-        if outcome.succeeded or outcome.quota_exhausted or outcome.network_unreachable:
+        if outcome.succeeded or outcome.quota_exhausted or outcome.network_unreachable or outcome.rate_limited:
             try:
                 await self._record_provider_availability(outcome)
             except Exception:
@@ -125,7 +132,8 @@ class SourcePriorityService:
                     exc_info=True,
                 )
         if not outcome.succeeded and not (outcome.quota_exhausted or outcome.network_unreachable):
-            # 与切换无关的失败不推进；成功仍要清零 streak，故只有「失败且两类都不是」提前返回。
+            # 与多源列表切换无关的失败不推进（限流只影响池成员可用态，不换列表当前源）；
+            # 成功仍要清零 streak，故只有「失败且额度/网络都不是」提前返回。
             return
         try:
             await self._apply(outcome)
@@ -152,20 +160,24 @@ class SourcePriorityService:
             row = await repo.get_availability(provider_id=outcome.provider_id, media_type=outcome.media_type)
             prev_quota = row.quota_streak if row is not None else 0
             prev_network = row.network_streak if row is not None else 0
-            new_quota, new_network = advance_member_state(
+            prev_rate = row.rate_limit_streak if row is not None else 0
+            new_quota, new_network, new_rate = advance_member_state(
                 quota_streak=prev_quota,
                 network_streak=prev_network,
+                rate_limit_streak=prev_rate,
                 quota_exhausted=outcome.quota_exhausted,
                 network_unreachable=outcome.network_unreachable,
+                rate_limited=outcome.rate_limited,
                 succeeded=outcome.succeeded,
             )
-            if new_quota == prev_quota and new_network == prev_network and row is not None:
+            if new_quota == prev_quota and new_network == prev_network and new_rate == prev_rate and row is not None:
                 return
             await repo.upsert_availability(
                 provider_id=outcome.provider_id,
                 media_type=outcome.media_type,
                 quota_streak=new_quota,
                 network_streak=new_network,
+                rate_limit_streak=new_rate,
                 last_reset_on=row.last_reset_on if row is not None else None,
             )
             await session.commit()

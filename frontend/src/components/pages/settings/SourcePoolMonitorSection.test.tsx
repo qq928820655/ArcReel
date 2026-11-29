@@ -19,6 +19,7 @@ function stubCommon() {
   ] as never);
   vi.spyOn(API, "getProviders").mockResolvedValue({ providers: [] } as never);
   vi.spyOn(API, "listCustomProviders").mockResolvedValue({ providers: [] } as never);
+  vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue([] as never);
 }
 
 const TASK = {
@@ -83,5 +84,42 @@ describe("SourcePoolMonitorSection", () => {
     render(<SourcePoolMonitorSection />);
 
     await waitFor(() => expect(screen.getByText("还没有任务经汇总源分配。")).toBeInTheDocument());
+  });
+
+  it("展示成员可用态，限流不可用的成员可手动恢复", async () => {
+    stubCommon();
+    vi.spyOn(API, "listSourcePoolTasks").mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 50,
+    } as never);
+    const availability = [
+      {
+        provider_id: "custom-5",
+        quota_streak: 0,
+        network_streak: 0,
+        rate_limit_streak: 3,
+        available: false,
+        unavailable_reason: "rate_limit" as const,
+      },
+    ];
+    vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue(availability as never);
+    const reset = vi.spyOn(API, "resetSourcePoolMemberAvailability").mockResolvedValue({ reset: true } as never);
+
+    render(<SourcePoolMonitorSection />);
+
+    await waitFor(() => expect(screen.getByText("custom-5")).toBeInTheDocument());
+    expect(screen.getByText("限流")).toBeInTheDocument();
+    expect(screen.getByText("不可用")).toBeInTheDocument();
+
+    // 恢复后接口把该成员置为可用，按钮随之禁用
+    vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue([
+      { ...availability[0], rate_limit_streak: 0, available: true, unavailable_reason: null },
+    ] as never);
+    screen.getByRole("button", { name: /恢复/ }).click();
+
+    await waitFor(() => expect(reset).toHaveBeenCalledWith(1, "custom-5"));
+    await waitFor(() => expect(screen.getByText("可用")).toBeInTheDocument());
   });
 });

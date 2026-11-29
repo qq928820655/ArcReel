@@ -256,6 +256,7 @@ class SourcePoolRepository(BaseRepository):
         media_type: str,
         quota_streak: int,
         network_streak: int,
+        rate_limit_streak: int = 0,
         last_reset_on: date | None,
     ) -> None:
         row = await self.get_availability(provider_id=provider_id, media_type=media_type)
@@ -266,14 +267,30 @@ class SourcePoolRepository(BaseRepository):
                     media_type=media_type,
                     quota_streak=quota_streak,
                     network_streak=network_streak,
+                    rate_limit_streak=rate_limit_streak,
                     last_reset_on=last_reset_on,
                 )
             )
         else:
             row.quota_streak = quota_streak
             row.network_streak = network_streak
+            row.rate_limit_streak = rate_limit_streak
             row.last_reset_on = last_reset_on
         await self.session.flush()
+
+    async def clear_availability(self, *, provider_id: str, media_type: str) -> bool:
+        """手动把某成员当天的可用态清零（额度/网络/限流 streak 全归零），供用户「重新启用」。
+
+        返回是否命中了现存行。次日重置与手动重置共用同一组归零语义，区别只在触发时机。
+        """
+        row = await self.get_availability(provider_id=provider_id, media_type=media_type)
+        if row is None:
+            return False
+        row.quota_streak = 0
+        row.network_streak = 0
+        row.rate_limit_streak = 0
+        await self.session.flush()
+        return True
 
     async def reset_availability_before(self, *, media_type: str, today: date) -> int:
         """把 ``last_reset_on`` 早于今天的行清零（每日重置）。返回受影响行数。"""
@@ -281,10 +298,11 @@ class SourcePoolRepository(BaseRepository):
         count = 0
         for row in rows:
             if (row.last_reset_on is None or row.last_reset_on < today) and (
-                row.quota_streak or row.network_streak or row.last_reset_on != today
+                row.quota_streak or row.network_streak or row.rate_limit_streak or row.last_reset_on != today
             ):
                 row.quota_streak = 0
                 row.network_streak = 0
+                row.rate_limit_streak = 0
                 row.last_reset_on = today
                 count += 1
         if count:

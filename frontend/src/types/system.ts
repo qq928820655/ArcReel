@@ -298,5 +298,16 @@ export interface SourcePoolTaskPage {
   page_size: number;
 }
 
+/** 池成员当天可用态：三个 streak 与是否被判为不可用。 */
+export interface PoolMemberAvailability {
+  provider_id: string;
+  quota_streak: number;
+  network_streak: number;
+  rate_limit_streak: number;
+  available: boolean;
+  /** 命中的不可用维度：quota / rate_limit / network；可用时为 null。 */
+  unavailable_reason: "quota" | "rate_limit" | "network" | null;
+}
+
 /** 汇总源自己的能力视图（GET /system/source-pools/{id}/capabilities）：形状对齐自定义供应商模型的能力视图。 */
 export type SourcePoolCapabilities = ProviderModelCapabilities;

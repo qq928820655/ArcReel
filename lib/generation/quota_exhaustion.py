@@ -170,6 +170,73 @@ def is_rate_limited(exc: BaseException) -> bool:
     return any(_http_status(candidate) == _RATE_LIMITED for candidate in _cause_chain(exc))
 
 
+#: 限流/风控的文案关键词，中英双语。与额度耗尽**刻意分开**：
+#:
+#: - 额度耗尽（``classify_quota_exhaustion``）说的是「这个账户今天/这阵子用不了了」，日配额耗尽属此类；
+#: - 限流（本函数）说的是「此刻请求太密被挡/被风控」，等一会儿或换源能继续。
+#:
+#: 两者对池成员的处理不同：额度耗尽当天直接剔除，限流则用更宽的阈值——连续多次撞同一堵墙才判定
+#: 该源此刻不可用，避免一次偶发限流就把排好的源踢出当天。
+#:
+#: 不含「每日上限」「号池无可用账号」——那是日配额耗尽，已由额度判定覆盖，重复收录会让同一次失败
+#: 同时推进两个 streak。
+RATE_LIMIT_KEYWORDS: tuple[str, ...] = (
+    # 英文（各家措辞不同）
+    "rate_limit",
+    "rate limit",
+    "ratelimit",
+    "too many requests",
+    "too many request",
+    "rate_limited",
+    # 中文
+    "限流",
+    "风控",
+    "请求过于频繁",
+    "请求太频繁",
+    "操作太频繁",
+    "访问过于频繁",
+    "触发频控",
+    "频率限制",
+    "频控",
+)
+
+
+def _has_rate_limit_keyword(exc: BaseException) -> bool:
+    haystack = _haystack(exc)
+    return any(keyword in haystack for keyword in RATE_LIMIT_KEYWORDS)
+
+
+def classify_rate_limited(exc: BaseException | str | None) -> bool:
+    """这次失败是否属于「限流/风控」——此刻请求被挡，等一会或换源可继续。
+
+    判定顺序与额度判定同向：
+    - 429 直接成立（除非正文明确是日配额耗尽，那种已由额度判定覆盖，这里仍返回 False 让额度维度
+      单独推进，避免同一次失败被两套 streak 各记一次）。
+    - 5xx 直接排除（上游故障时正文里的 "rate limit" 说的是限流服务挂了）。
+    - 其余状态码（含无状态码）只在错误文本命中限流关键词时成立。
+
+    与额度耗尽互斥：先判额度，额度成立时不进本函数（调用方按顺序处理）。
+    """
+    if exc is None:
+        return False
+    # 日配额耗尽已由额度维度覆盖：它也可能带 429，此处让位，避免双重计数。
+    if classify_quota_exhaustion(exc):
+        return False
+    if isinstance(exc, str):
+        haystack = exc.lower()
+        return any(keyword in haystack for keyword in RATE_LIMIT_KEYWORDS)
+
+    for candidate in _cause_chain(exc):
+        status = _http_status(candidate)
+        if status in _UPSTREAM_FAILURE_STATUS:
+            continue
+        if status == _RATE_LIMITED:
+            return True
+        if _has_rate_limit_keyword(candidate):
+            return True
+    return False
+
+
 #: 「提供商网络不可达」：连接建立阶段就失败、请求确定没送到供应商。
 #:
 #: 与 ``lib.backends.backend_runtime._NOT_SENT_TRANSPORT_ERRORS`` 同源、同口径——那里用它判「重试是否

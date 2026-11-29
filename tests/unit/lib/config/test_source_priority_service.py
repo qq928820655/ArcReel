@@ -6,6 +6,7 @@ import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from lib.config.source_pool import RATE_LIMIT_STREAK_THRESHOLD
 from lib.config.source_priority import (
     NETWORK_STREAK_THRESHOLD,
     SourcePriorityConfig,
@@ -299,6 +300,41 @@ async def test_network_failure_task_outcome_flags(db_session: AsyncSession, proj
     assert outcome is not None
     assert outcome.network_unreachable is True
     assert outcome.quota_exhausted is False
+    assert outcome.rate_limited is False
+
+
+async def test_rate_limit_task_outcome_flags(db_session: AsyncSession, project_with_priority):
+    from lib.config.source_priority_service import task_outcome
+
+    outcome = task_outcome(_task(), succeeded=False, exc=_http_error(429, "rate limit"), provider_id="ark")
+    assert outcome is not None
+    assert outcome.rate_limited is True
+    assert outcome.quota_exhausted is False
+    assert outcome.network_unreachable is False
+
+
+async def test_rate_limit_does_not_advance_source_priority_list(db_session: AsyncSession, project_with_priority):
+    """限流只推进池成员可用态，不切多源优先级列表的当前行。"""
+    service = await _service(db_session)
+    exc = _http_error(429, "rate limit")
+    for _ in range(RATE_LIMIT_STREAK_THRESHOLD + 1):
+        await service(_task(), succeeded=False, exc=exc, provider_id="ark")
+    # 列表当前行不动（限流不换源列表）
+    assert (await _state3(db_session))[0] == 0
+
+
+async def test_rate_limit_marks_provider_unavailable(db_session: AsyncSession, project_with_priority):
+    """连续限流达阈值后，供应商可用态表把该源记为当天不可用（rate_limit_streak 达阈值）。"""
+    from lib.db.repositories.source_pool_repo import SourcePoolRepository
+
+    service = await _service(db_session)
+    exc = _http_error(429, "rate limit")
+    for _ in range(RATE_LIMIT_STREAK_THRESHOLD):
+        await service(_task(), succeeded=False, exc=exc, provider_id="ark")
+    async with async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)() as session:
+        row = await SourcePoolRepository(session).get_availability(provider_id="ark", media_type="video")
+        assert row is not None
+        assert row.rate_limit_streak == RATE_LIMIT_STREAK_THRESHOLD
 
 
 async def test_non_network_non_quota_failure_ignored(db_session: AsyncSession, project_with_priority):
