@@ -129,8 +129,9 @@ async def test_build_threads_injected_deps_into_options(tmp_path: Path) -> None:
     assert "PreToolUse" in options.hooks
     # sandbox 启用 → sandbox settings 编译进 options
     assert options.sandbox.get("enabled") is True
-    # 用户消息回放开关：缺失则 SDK 不回放副本，身份映射无从建立
-    assert options.extra_args == {"replay-user-messages": None}
+    # 用户消息回放开关：缺失则 SDK 不回放副本，身份映射无从建立；
+    # autocompact 把压缩窗口抬到 300k，避开默认约 168k 触发点
+    assert options.extra_args == {"replay-user-messages": None, "autocompact": "300000"}
     # CLI stdout 单条 NDJSON 行的缓冲上限：默认 1 MiB 会被附图请求的回放副本撞穿
     assert options.max_buffer_size == CLI_STDOUT_MAX_BUFFER_BYTES == 32 * 1024 * 1024
     # 会话状态帧：CLI 欠后续轮次时一直报 running，会话层据此保护会话不被断开
@@ -454,3 +455,32 @@ async def test_read_only_subagents_cannot_call_any_tool_beyond_reading(tmp_path:
         assert not await _denied_by_pre_tool_use(options, writer, agent_type="generate-assets", agent_id="agent-2"), (
             f"其他子智能体的 {writer} 不受只读名单约束"
         )
+
+
+class TestAutocompactWindow:
+    """自动压缩窗口解析：默认 300k，环境变量可覆盖，非法值回落。"""
+
+    def test_defaults_to_300k(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.delenv("ARCREEL_AUTOCOMPACT_WINDOW", raising=False)
+        assert _resolve_autocompact_window() == "300000"
+
+    def test_accepts_valid_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", "500000")
+        assert _resolve_autocompact_window() == "500000"
+
+    def test_accepts_auto(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", "auto")
+        assert _resolve_autocompact_window() == "auto"
+
+    @pytest.mark.parametrize("bad", ["99999", "1000001", "abc", "-5", "0"])
+    def test_falls_back_on_invalid(self, monkeypatch: pytest.MonkeyPatch, bad: str) -> None:
+        from server.agent_runtime.options_assembler import _resolve_autocompact_window
+
+        monkeypatch.setenv("ARCREEL_AUTOCOMPACT_WINDOW", bad)
+        assert _resolve_autocompact_window() == "300000"

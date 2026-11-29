@@ -51,6 +51,35 @@ _EMBEDDED_AGENT_TOKEN_EXPIRY_SECONDS = 15 * 60
 # 1.5 MB 源 × 4/3 base64 ≈ 10 MB，取 32 MiB 留余量。官方无推荐值。
 CLI_STDOUT_MAX_BUFFER_BYTES = 32 * 1024 * 1024
 
+# 自动压缩窗口（token）。CLI 的 ``--autocompact`` 接受 100000–1000000 或 "auto"；
+# 默认的 auto 会在约 168k 就触发压缩，而压缩本身要把整段上下文喂回模型生成摘要，
+# 单次 48–120 秒，叠加正常推理很容易撞满网关 120 秒超时（表现为 524）。把窗口抬到
+# 300k，让压缩在约 280k 才触发，避免长会话在 168k 附近反复压缩-震荡。
+# 通过 ``ARCREEL_AUTOCOMPACT_WINDOW`` 覆盖；空串或非法值回落默认。
+_DEFAULT_AUTOCOMPACT_WINDOW = 300_000
+
+
+def _resolve_autocompact_window() -> str:
+    """``--autocompact`` 的取值：合法窗口值原样返回，否则回落到默认 300k。
+
+    CLI 只认 ``auto`` 或 100000–1000000 的整数；这里做同样的边界校验，非法输入不传下去
+    （否则 CLI 启动即报错）。
+    """
+    raw = os.environ.get("ARCREEL_AUTOCOMPACT_WINDOW", "").strip()
+    if not raw:
+        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
+    if raw == "auto":
+        return raw
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 非法（%r），回落默认 %d", raw, _DEFAULT_AUTOCOMPACT_WINDOW)
+        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
+    if not 100_000 <= value <= 1_000_000:
+        logger.warning("ARCREEL_AUTOCOMPACT_WINDOW 越界（%d），回落默认 %d", value, _DEFAULT_AUTOCOMPACT_WINDOW)
+        return str(_DEFAULT_AUTOCOMPACT_WINDOW)
+    return str(value)
+
 
 class AgentEnv(dict[str, str]):
     """注入 ``ClaudeAgentOptions.env`` 的环境变量，并带着注入凭证的计价依据快照。
@@ -396,7 +425,9 @@ class OptionsAssembler:
             max_buffer_size=CLI_STDOUT_MAX_BUFFER_BYTES,
             # CLI 只在该开关下把 stdin 收到的用户消息带 uuid 回放到 stdout。
             # 不开则回放副本根本不出现：echo 去重与用户消息身份映射都不会触发。
-            extra_args={"replay-user-messages": None},
+            # autocompact 把压缩窗口抬到 300k，避开默认约 168k 触发点——压缩单次耗时
+            # 48–120 秒，太频繁会叠加推理撞满网关 120 秒超时。
+            extra_args={"replay-user-messages": None, "autocompact": _resolve_autocompact_window()},
             resume=resume_id,
             session_id=session_id,
             can_use_tool=can_use_tool,
