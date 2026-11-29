@@ -219,6 +219,7 @@ class CapacityTable:
         image_max = _read_int_env("IMAGE_MAX_WORKERS", 5, minimum=1)
         video_max = _read_int_env("VIDEO_MAX_WORKERS", 3, minimum=1)
         audio_max = _read_int_env("AUDIO_MAX_WORKERS", 10, minimum=1)
+        text_max = _read_int_env("TEXT_MAX_WORKERS", 1, minimum=1)
         # 无用户配置的装载路径：每条 lane 取声明默认（若有）→ 否则全局默认
         limits = {
             pid: cls._lane_limits(
@@ -235,7 +236,7 @@ class CapacityTable:
                 "image": image_max,
                 "video": video_max,
                 "audio": audio_max,
-                "text": 1,
+                "text": text_max,
                 RENDER_MEDIA_TYPE: RENDER_LANE_CONCURRENCY,
             },
         )
@@ -246,6 +247,7 @@ class CapacityTable:
         default_image = _read_int_env("IMAGE_MAX_WORKERS", 5, minimum=1)
         default_video = _read_int_env("VIDEO_MAX_WORKERS", 3, minimum=1)
         default_audio = _read_int_env("AUDIO_MAX_WORKERS", 10, minimum=1)
+        default_text = _read_int_env("TEXT_MAX_WORKERS", 1, minimum=1)
 
         limits: dict[str, dict[str, int]] = {}
         async with safe_session_factory() as session:
@@ -305,7 +307,7 @@ class CapacityTable:
                 "image": default_image,
                 "video": default_video,
                 "audio": default_audio,
-                "text": 1,
+                "text": default_text,
                 RENDER_MEDIA_TYPE: RENDER_LANE_CONCURRENCY,
             },
         )
