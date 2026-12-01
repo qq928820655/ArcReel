@@ -12,7 +12,7 @@ import asyncio
 import logging
 import random
 import re
-from collections.abc import Collection
+from collections.abc import AsyncIterator, Collection
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
@@ -798,6 +798,41 @@ class EventLogStore:
             rows = result.all()
         return [{"seq": int(row.seq), **row.payload} for row in rows]
 
+    async def iter_after(
+        self,
+        session_id: str,
+        after_seq: int = -1,
+        *,
+        batch_size: int = 500,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """按 seq 升序分批产出 ``after_seq`` 之后的条目，每批独立查询、产出后即释放。
+
+        冷订阅回放长会话时不能像 :meth:`list_after` 那样一次性把全部条目读进内存：
+        单会话可达数万条、payload 数百 MB，反序列化后常驻直到整条流结束，多次订阅/
+        重连叠加即把进程推向 OOM。这里用 keyset 分页（``seq > 上批末条``）逐批读取，
+        调用方边 yield 边发送，单批对象在下一次查询前即可回收。
+        """
+        cursor = after_seq
+        while True:
+            async with self._session_factory() as session:
+                result = await session.execute(
+                    select(AgentSessionEventLogEntry.seq, AgentSessionEventLogEntry.payload)
+                    .where(
+                        AgentSessionEventLogEntry.session_id == session_id,
+                        AgentSessionEventLogEntry.seq > cursor,
+                    )
+                    .order_by(AgentSessionEventLogEntry.seq)
+                    .limit(batch_size)
+                )
+                rows = result.all()
+            if not rows:
+                return
+            for row in rows:
+                cursor = int(row.seq)
+                yield {"seq": cursor, **row.payload}
+            if len(rows) < batch_size:
+                return
+
     async def list_tail(
         self,
         session_id: str,
@@ -1012,6 +1047,19 @@ class EventLogService:
         await self.ensure_backfilled(session_id, project_cwd)
         return await self._store.list_after(session_id, after_seq)
 
+    async def iter_entries(
+        self,
+        session_id: str,
+        project_cwd: Path | str | None,
+        *,
+        after_seq: int = -1,
+        batch_size: int = 500,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """分批产出 ``after_seq`` 之后的条目（冷订阅回放用），避免一次性全量载入。"""
+        await self.ensure_backfilled(session_id, project_cwd)
+        async for entry in self._store.iter_after(session_id, after_seq, batch_size=batch_size):
+            yield entry
+
     async def list_recent_entries(
         self,
         session_id: str,
@@ -1048,7 +1096,7 @@ class EventLogService:
         if linked is not None:
             return linked
         await self.ensure_backfilled(session_id, project_cwd)
-        for entry in await self._store.list_after(session_id):
+        async for entry in self._store.iter_after(session_id):
             if entry.get("uuid") != entry_uuid:
                 continue
             if entry.get("type") != ENTRY_TYPE_USER or entry.get("subtype") or entry.get("parent_tool_use_id"):

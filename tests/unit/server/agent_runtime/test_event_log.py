@@ -664,6 +664,22 @@ class TestEventLogStore:
         assert [e["uuid"] for e in entries] == ["b", "c"]
         assert await log_store.list_after("s1", after_seq=2) == []
 
+    async def test_iter_after_yields_all_entries_in_order_across_batches(self, log_store: EventLogStore):
+        """分批迭代跨多批时按 seq 升序产出全部条目，结果与 list_after 一致。"""
+        await log_store.append("s1", [{"type": "user", "uuid": f"u{i}"} for i in range(25)])
+        collected = [e async for e in log_store.iter_after("s1", after_seq=-1, batch_size=4)]
+        assert [e["uuid"] for e in collected] == [f"u{i}" for i in range(25)]
+        assert [e["seq"] for e in collected] == list(range(25))
+
+    async def test_iter_after_respects_cursor_and_batch_boundary(self, log_store: EventLogStore):
+        """after_seq 跳过已读条目；批大小恰好整除时也不会重复或漏读。"""
+        await log_store.append("s1", [{"type": "user", "uuid": f"u{i}"} for i in range(8)])
+        collected = [e async for e in log_store.iter_after("s1", after_seq=2, batch_size=3)]
+        assert [e["uuid"] for e in collected] == ["u3", "u4", "u5", "u6", "u7"]
+
+    async def test_iter_after_empty_session(self, log_store: EventLogStore):
+        assert [e async for e in log_store.iter_after("nobody")] == []
+
     async def test_list_tail_returns_latest_page_and_has_more(self, log_store: EventLogStore):
         await log_store.append("s1", [{"type": "user", "uuid": f"u{i}"} for i in range(10)])
 

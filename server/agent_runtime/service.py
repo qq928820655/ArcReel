@@ -788,8 +788,12 @@ class AssistantService:
             if not isinstance(ready, SubscriptionReady):
                 return
             # 订阅已先行建立（无缝隙）；订阅与库读之间重复投递的条目由 seq
-            # 门槛过滤——身份比对，非内容比对。
-            for entry in await self.event_log.list_entries(session_id, project_cwd, after_seq=last_seq):
+            # 门槛过滤——身份比对，非内容比对。存量回放分批读，边读边发，
+            # 不把整段会话（可达数万条、数百 MB）一次性载入内存——长会话冷订阅
+            # 全量载入再叠加多次重连正是进程内存冲到数 GB 被 OOM 杀的根源。
+            async for entry in self.event_log.iter_entries(session_id, project_cwd, after_seq=last_seq):
+                if request is not None and await request.is_disconnected():
+                    return
                 last_seq = max(last_seq, self._entry_seq(entry))
                 yield self._entry_sse_event(entry)
 

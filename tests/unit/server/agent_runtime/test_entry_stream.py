@@ -381,9 +381,16 @@ class _CursorCapturingService:
         self.captured_after = after_seq
         yield ServerSentEvent(event="status", data={"status": "idle"})
 
-    async def list_session_entries(self, session_id, *, meta=None, after_seq=-1):
+    async def list_session_entries(self, session_id, *, meta=None, after_seq=-1, limit=None, before_seq=None):
         self.captured_after = after_seq
-        return {"session_id": session_id, "status": "idle", "entries": [], "draft": None, "draft_rev": 0}
+        return {
+            "session_id": session_id,
+            "status": "idle",
+            "entries": [],
+            "draft": None,
+            "draft_rev": 0,
+            "has_more": False,
+        }
 
 
 def _build_client(monkeypatch, fake_service) -> TestClient:
