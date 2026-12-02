@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import { API } from "@/api";
-import type { UsageRecord, UsageRecordDetail, UsageSummary } from "@/types";
+import type { SessionMeta, UsageRecord, UsageRecordDetail, UsageSummary } from "@/types";
 
 /** 悬浮层右栏「最近已结束」的条数。 */
 export const HEADER_RECENT_LIMIT = 10;
@@ -17,6 +17,11 @@ interface UsageHeaderState {
   recent: UsageRecord[];
   /** 无任务代表的 pending 调用；有任务的那部分由任务 store 提供。 */
   pending: UsageRecord[];
+  /**
+   * 本项目正在运行的 Agent 会话。Agent 会话的用量是一轮结束才落终态行，运行期间没有
+   * pending 记录，靠它把「正在进行的助手会话」补进进行中区。
+   */
+  runningSessions: SessionMeta[];
   /** 上一轮刷新里有请求失败：面板上的数据可能是旧的或缺的，界面据此给出提示与重试。 */
   loadFailed: boolean;
 
@@ -37,6 +42,7 @@ const EMPTY_DATA = {
   summary: null,
   recent: [] as UsageRecord[],
   pending: [] as UsageRecord[],
+  runningSessions: [] as SessionMeta[],
   loadFailed: false,
 };
 
@@ -92,13 +98,14 @@ export const useUsageHeaderStore = create<UsageHeaderState>((set, get) => {
   const run = async (signal: AbortSignal) => {
     const projectName = get().projectName;
     if (projectName === null) return;
-    const [summary, recent, pending] = await Promise.all([
+    const [summary, recent, pending, sessions] = await Promise.all([
       API.getUsageSummary({ projectName }, { signal }).catch(() => null),
       API.getUsageRecords(
         { projectName, statuses: FINISHED_STATUSES, limit: HEADER_RECENT_LIMIT, order: "finished" },
         { signal },
       ).catch(() => null),
       API.getUsageRecords({ projectName, statuses: ["pending"] }, { signal }).catch(() => null),
+      API.listAssistantSessions(projectName, "running", { signal }).catch(() => null),
     ]);
     // 被接管方作废时不写回：这一轮的结果属于上一个项目，或已有更新的一轮在跑。
     // 作废在这里就返回，故三个 null 之中不含被 abort 的那种，只代表真的失败。
@@ -107,6 +114,7 @@ export const useUsageHeaderStore = create<UsageHeaderState>((set, get) => {
       summary: summary ?? get().summary,
       recent: recent?.items ?? get().recent,
       pending: pending?.items ?? get().pending,
+      runningSessions: sessions?.sessions ?? get().runningSessions,
       loadFailed: summary === null || recent === null || pending === null,
     });
   };

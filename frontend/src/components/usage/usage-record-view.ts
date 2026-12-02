@@ -1,6 +1,7 @@
 import type {
   CallType,
   EpisodeItemRef,
+  SessionMeta,
   TaskItem,
   TaskMediaType,
   UsageRecord,
@@ -42,6 +43,36 @@ export interface UsageRecordView {
   costAmount: number | null;
   unpricedReason: string | null;
   currency: string;
+}
+
+/**
+ * 正在运行的 Agent 会话投影成进行中的一行。会话的用量一轮结束才落终态行，运行期间
+ * 没有 pending 记录，故以会话本身为行来源；供应商/模型在会话元数据里拿不到，留空由
+ * 界面显示「待解析」。计时起点用会话的 updated_at（本轮开始写入的最后时间）。
+ */
+export function runningSessionToView(session: SessionMeta): UsageRecordView {
+  return {
+    key: `session:${session.id}`,
+    recordId: null,
+    taskId: null,
+    projectName: session.project_name,
+    projectTitle: null,
+    mediaType: "text",
+    provider: null,
+    model: null,
+    status: "pending",
+    purpose: "assistant_session",
+    segmentId: null,
+    segmentRef: null,
+    errorCode: null,
+    errorMessage: null,
+    startedAt: session.updated_at,
+    finishedAt: null,
+    durationMs: null,
+    costAmount: null,
+    unpricedReason: null,
+    currency: "USD",
+  };
 }
 
 export function usageRecordToView(record: UsageRecord): UsageRecordView {

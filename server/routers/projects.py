@@ -139,6 +139,11 @@ from server.tool_runtime import truncation_problem
 
 router = APIRouter()
 
+# 项目制作状态的重算很贵（全量产物比对，实测单次 6-15s）。批量生成期间项目签名持续变化，
+# 缓存连续失效，前端又高频轮询，同一项目的并发请求会把线程池占满、各持一份项目快照，
+# 内存峰值叠加到数 GB 触发 OOM。合流后同一项目的并发请求只算一次，其余共享结果。
+_workflow_status_coalescer = RequestCoalescer()
+
 # 自带认证端点：浏览器原生下载导航带不了 Authorization header，
 # 端点内 verify_download_token 校验短时效下载 token，注册时不挂 Bearer 依赖。
 self_auth_router = APIRouter()
@@ -885,11 +890,17 @@ async def get_workflow_status(
 ):
     """Return the authenticated, server-authoritative project workflow status."""
 
-    try:
+    async def _compute() -> tuple[dict[str, Any], dict[str, Any]]:
         manager = get_project_manager()
         status = await asyncio.to_thread(WorkflowStateService(manager).get_status, name, episode)
         project = await asyncio.to_thread(manager.load_project, name)
-        return WorkflowStatus.model_validate(present_episode_diagnostics(status.model_dump(mode="json"), project, _t))
+        return status.model_dump(mode="json"), project
+
+    try:
+        # 只合流昂贵且与语言无关的部分（状态计算 + 项目加载）；本地化诊断与语言相关，
+        # 必须在合流后按各请求自己的 _t 逐份执行，不能共享。
+        status_dict, project = await _workflow_status_coalescer.run((name, episode), _compute)
+        return WorkflowStatus.model_validate(present_episode_diagnostics(status_dict, project, _t))
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=name) from exc
     except WorkflowRequestError as exc:

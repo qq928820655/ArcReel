@@ -30,6 +30,7 @@ import {
   usageProjectLabel,
 } from "./usage-record-format";
 import {
+  runningSessionToView,
   sortByStartedDesc,
   taskToUsageRecordView,
   usageRecordToView,
@@ -120,6 +121,7 @@ export function UsagePanelContent({
   const summary = useUsageHeaderStore((s) => s.summary);
   const recent = useUsageHeaderStore((s) => s.recent);
   const pendingRecords = useUsageHeaderStore((s) => s.pending);
+  const runningSessions = useUsageHeaderStore((s) => s.runningSessions);
   const detailId = useUsageHeaderStore((s) => s.detailId);
   const detail = useUsageHeaderStore((s) => s.detail);
   const detailLoading = useUsageHeaderStore((s) => s.detailLoading);
@@ -170,11 +172,14 @@ export function UsagePanelContent({
       views.push(view);
     }
     for (const record of pendingRecords) views.push(usageRecordToView(record));
+    // 正在运行的 Agent 会话：用量一轮结束才落终态行，运行期间没有 pending 记录，
+    // 以会话本身补一行进行中，避免「正在操作却没出现在进行中」。
+    for (const session of runningSessions) views.push(runningSessionToView(session));
     return sortByStartedDesc(views).map((view) => ({
       view,
       task: byKey.get(view.key) ?? null,
     }));
-  }, [activeTasks, pendingRecords]);
+  }, [activeTasks, pendingRecords, runningSessions]);
 
   const finishedRows = useMemo(() => recent.map(usageRecordToView), [recent]);
 
@@ -183,7 +188,8 @@ export function UsagePanelContent({
     summary !== null &&
     summary.kpi.calls === 0 &&
     activeRows.length === 0 &&
-    finishedRows.length === 0;
+    finishedRows.length === 0 &&
+    runningSessions.length === 0;
 
   // 按 task_id 分别记在途：多条下载失败的行可以同时重试，用单个 id 会让先返回的那条
   // 把后点的那条的加载态一并清掉。

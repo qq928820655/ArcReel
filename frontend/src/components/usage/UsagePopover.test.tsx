@@ -7,7 +7,7 @@ import { useAppStore } from "@/stores/app-store";
 import { useTasksStore } from "@/stores/tasks-store";
 import { useUsageHeaderStore } from "@/stores/usage-header-store";
 import { makeTask } from "@/test/factories";
-import type { EpisodeItemRef, UsageRecord, UsageSummary } from "@/types";
+import type { EpisodeItemRef, SessionMeta, UsageRecord, UsageSummary } from "@/types";
 import { makeUsageRecord, makeUsageRecordDetail, makeUsageSummary } from "./usage-fixtures";
 import {
   HEADER_PROJECT,
@@ -51,12 +51,14 @@ function openPopover(state: {
   summary?: UsageSummary;
   recent?: UsageRecord[];
   pending?: UsageRecord[];
+  runningSessions?: SessionMeta[];
 }) {
   useUsageHeaderStore.setState({
     projectName: HEADER_PROJECT,
     summary: state.summary ?? makeUsageSummary(),
     recent: state.recent ?? [],
     pending: state.pending ?? [],
+    runningSessions: state.runningSessions ?? [],
   });
   useAppStore.setState({ usagePanelOpen: true });
   return renderUsageHeaderEntry();
@@ -106,6 +108,22 @@ describe("UsagePopover", () => {
     expect(screen.getByText("还没有已结束的调用。")).toBeInTheDocument();
     expect(screen.getByText("本项目 · 全部")).toBeInTheDocument();
     expect(screen.getByText("0 成功")).toBeInTheDocument();
+  });
+
+  it("lists a running agent session in the in-progress column", () => {
+    const session: SessionMeta = {
+      id: "sess-1",
+      project_name: HEADER_PROJECT,
+      title: "写剧本",
+      status: "running",
+      created_at: "2026-12-02T10:00:00Z",
+      updated_at: "2026-12-02T10:00:00Z",
+    };
+    openPopover({ summary: makeUsageSummary({ kpi: EMPTY_KPI }), runningSessions: [session] });
+
+    const running = screen.getByRole("region", { name: "进行中" });
+    expect(within(running).getByText("Agent 会话")).toBeInTheDocument();
+    expect(within(running).queryByText("当前没有进行中的调用。")).not.toBeInTheDocument();
   });
 
   it("keeps a placeholder in the in-progress column while only finished calls exist", () => {
