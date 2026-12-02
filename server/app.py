@@ -593,6 +593,10 @@ async def lifespan(app: FastAPI):
 
     source_priority_reset = start_source_priority_reset(async_session_factory)
     # 供应商素材库入库任务：启动时恢复中断的提交，之后推进中转上传、状态查询与中转副本清理；随应用关停取消
+    # 内存回收兜底：重读接口被高频轮询时 RSS 会随 glibc 空闲堆棘轮上涨，定期 trim 归还 OS。
+    from server.services.system.memory_guard import start_memory_guard, stop_memory_guard
+
+    memory_guard = start_memory_guard()
     asset_ingest = start_asset_ingest(async_session_factory)
     # 远端素材：启动时结算中断的正式提交，之后重试删除待删除的正式对象、重算对象引用、清理闲置的本地工作文件（项目与全局资产库）；随应用关停取消
     material_maintenance = start_material_maintenance(
@@ -603,6 +607,7 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         await material_maintenance.stop()
+        await stop_memory_guard(memory_guard)
         await stop_asset_ingest(asset_ingest)
         await stop_source_priority_reset(source_priority_reset)
         await stop_trash_expiry(trash_expiry)

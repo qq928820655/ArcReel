@@ -69,6 +69,7 @@ from lib.infra.async_thread import (
 )
 from lib.infra.data_root_layout import DataRootLayout
 from lib.infra.json_io import domain_error_on_value_error
+from lib.infra.memory import release_memory
 from lib.material.formal_objects import formal_commit_on, release_holder
 from lib.project import deleted_projects
 from lib.project.asset_fingerprints import compute_asset_fingerprints
@@ -894,6 +895,10 @@ async def get_workflow_status(
         manager = get_project_manager()
         status = await asyncio.to_thread(WorkflowStateService(manager).get_status, name, episode)
         project = await asyncio.to_thread(manager.load_project, name)
+        # 全量产物比对的瞬时峰值可达数百 MB，glibc 默认不把释放后的堆归还 OS，RSS 会停在
+        # 峰值附近、多次计算后棘轮上涨直到 OOM。每次真实计算（合流后只跑一次）收尾时
+        # 主动 GC + malloc_trim 把空闲堆交还 OS。放线程里跑，停顿不阻塞事件循环。
+        await asyncio.to_thread(release_memory)
         return status.model_dump(mode="json"), project
 
     try:
