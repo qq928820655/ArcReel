@@ -60,7 +60,7 @@ async def test_missing_audio_data_raises_without_file(tmp_path: Path):
         )
         b = MimoAudioBackend(api_key="sk", base_url="https://api.xiaomimimo.com/v1")
         out = tmp_path / "e.wav"
-        with pytest.raises(RuntimeError, match="audio.data"):
+        with pytest.raises(RuntimeError, match=r"audio\.data"):
             await b.synthesize(AudioSynthesisRequest(text="x", output_path=out, voice="冰糖"))
     assert not out.exists()
 
@@ -77,6 +77,39 @@ async def test_invalid_base64_raises_without_file(tmp_path: Path):
         with pytest.raises(RuntimeError, match="base64"):
             await b.synthesize(AudioSynthesisRequest(text="x", output_path=out, voice="冰糖"))
     assert not out.exists()
+
+
+async def test_voice_design_puts_description_in_user_message_without_voice(tmp_path: Path):
+    with capture_http() as router:
+        route = router.post(_CHAT_URL).mock(return_value=_ok(b"RIFFdesign"))
+        b = MimoAudioBackend(api_key="sk", base_url="https://api.xiaomimimo.com/v1", model="mimo-v2.5-tts-voicedesign")
+        out = tmp_path / "d.wav"
+        await b.synthesize(
+            AudioSynthesisRequest(text="你好", output_path=out, voice="", voice_description="低沉温和的中年男声")
+        )
+
+    body = request_json(only_request(route))
+    assert body["model"] == "mimo-v2.5-tts-voicedesign"
+    assert body["messages"] == [
+        {"role": "user", "content": "低沉温和的中年男声"},
+        {"role": "assistant", "content": "你好"},
+    ]
+    # 声音设计不带 audio.voice
+    assert body["audio"] == {"format": "wav"}
+    assert out.read_bytes() == b"RIFFdesign"
+
+
+async def test_voice_design_without_description_raises(tmp_path: Path):
+    b = MimoAudioBackend(api_key="sk", base_url="https://api.xiaomimimo.com/v1", model="mimo-v2.5-tts-voicedesign")
+    with pytest.raises(RuntimeError, match="音色描述"):
+        await b.synthesize(AudioSynthesisRequest(text="你好", output_path=tmp_path / "x.wav", voice=""))
+
+
+def test_voice_design_model_declares_capability():
+    b = MimoAudioBackend(api_key="sk", model="mimo-v2.5-tts-voicedesign")
+    assert AudioCapability.VOICE_DESIGN in b.capabilities
+    preset = MimoAudioBackend(api_key="sk", model="mimo-v2.5-tts")
+    assert AudioCapability.VOICE_DESIGN not in preset.capabilities
 
 
 def test_declares_voice_catalog_without_speed():

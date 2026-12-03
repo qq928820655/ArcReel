@@ -14,6 +14,8 @@ class AudioCapability(StrEnum):
     TEXT_TO_SPEECH = "text_to_speech"
     #: 合成请求的 ``speed`` 会传给供应商。未声明的 backend 忽略语速，项目设置里的配音语速对它不生效。
     SPEECH_SPEED = "speech_speed"
+    #: 支持用自然语言描述设计音色（请求的 ``voice_description`` 生效，``voice`` 不参与合成）。
+    VOICE_DESIGN = "voice_design"
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,9 @@ class AudioSynthesisRequest:
     # 语速只对声明 ``AudioCapability.SPEECH_SPEED`` 的 backend 生效；同步 qwen3-tts-flash 不支持
     # （speech_rate 仅 realtime WebSocket 版可用），后端记 debug log 忽略。
     speed: float | None = None
+    # 声音设计（voice design）：用自然语言描述目标音色，由支持该能力的 backend 据此合成，
+    # 此时 ``voice`` 不参与合成。不支持该能力的 backend 忽略此字段。
+    voice_description: str | None = None
 
 
 @dataclass

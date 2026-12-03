@@ -236,12 +236,13 @@ export async function enqueueCharacterVoiceSample(
   name: string,
   text: string,
   voice: string,
+  options: { voiceDescription?: string; audioModel?: string } = {},
 ): Promise<EnqueueResult> {
   // 音色试听样本与该角色的资产图生成/编辑共用同一资源槽（kind "character"）：
   // 二者互斥可接受——试听样本本就该在角色卡其它生成任务空闲时才发起。
   const res = await submit(
     [markResource(projectName, "character", name, "voice_sample")],
-    () => API.generateCharacterVoiceSample(projectName, name, text, voice),
+    () => API.generateCharacterVoiceSample(projectName, name, text, voice, options),
     oneTaskId,
   );
   notifyEnqueued(res.deduped, i18n.t("dashboard:voice_sample_task_submitted_toast", { name }));

@@ -11,6 +11,7 @@
 
 import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -101,7 +102,12 @@ class GenerateTtsRequest(BaseModel):
 
 class GenerateVoiceSampleRequest(BaseModel):
     text: str
-    voice: str
+    # 预置音色模式必填；声音设计模式下不使用，可为空。
+    voice: str = ""
+    # 声音设计模式：用自然语言描述目标音色，仅当 audio_model 指向支持声音设计的模型时生效。
+    voice_description: str | None = None
+    # 显式指定 audio 模型（如 mimo-v2.5-tts-voicedesign）；缺省走项目/全局默认 audio backend。
+    audio_model: str | None = None
 
 
 class ConfirmVoiceSampleRequest(BaseModel):
@@ -505,6 +511,7 @@ async def get_audio_backend_voices(project_name: str, _t: Translator):
         audio=AudioLaneRequest(),
     )
     audio = ctx.audio
+    design_models = await _voice_design_models(audio.provider_model.provider_id)
     # backend 的 VoiceOption.label 对 DashScope 等携带描述性文案的供应商存的是 lib/i18n
     # 翻译 key（不是直出文案），本层按请求 locale 渲染；无描述信息、label 本就等于 id
     # 的供应商（如 OpenAI）_t() 找不到对应 key 时原样返回原字符串，无副作用。
@@ -513,7 +520,45 @@ async def get_audio_backend_voices(project_name: str, _t: Translator):
         "provider_id": audio.provider_model.provider_id,
         "model": audio.backend_model,
         "voices": [{"id": v.id, "label": _t(v.label)} for v in audio.voices],
+        # 该供应商下支持「声音设计」的模型（用自然语言描述生成音色）；空表示不支持。
+        "voice_design_models": design_models,
     }
+
+
+async def _voice_design_models(provider_id: str) -> list[str]:
+    """列出该 provider 下声明了 VOICE_DESIGN 能力的 audio 模型 id。
+
+    逐个构造 backend 查 capabilities；构造或查询失败按「不支持」跳过，不影响音色列表。
+    """
+    from lib.backends.audio_backends.base import AudioCapability
+    from lib.db import async_session_factory
+    from lib.db.repositories.custom_provider_repo import CustomProviderRepository
+    from server.services.tasks.generation_context import audio_backend_profile
+
+    if not provider_id.startswith("custom-"):
+        return []
+    try:
+        numeric_id = int(provider_id.removeprefix("custom-"))
+    except ValueError:
+        return []
+    try:
+        async with async_session_factory() as session:
+            models = await CustomProviderRepository(session).list_enabled_models_by_media_type("audio")
+    except Exception:
+        # 能力探测失败按「不支持」处理，不阻断音色列表主功能。
+        return []
+    result: list[str] = []
+    for model in models:
+        if model.provider_id != numeric_id:
+            continue
+        try:
+            profile = await audio_backend_profile(provider_id, model.model_id)
+        except Exception:
+            # 该模型构造失败即视为不支持声音设计，跳过。
+            continue
+        if AudioCapability.VOICE_DESIGN in profile.capabilities:
+            result.append(model.model_id)
+    return result
 
 
 @router.post("/projects/{project_name}/characters/{name}/voice-sample")
@@ -531,11 +576,16 @@ async def generate_character_voice_sample(
     """
     text = req.text.strip()
     voice = req.voice.strip()
+    description = (req.voice_description or "").strip()
     if not text:
         raise BadRequestError("prompt_text_empty")
     if len(text) > VOICE_SAMPLE_TEXT_MAX_LENGTH:
         raise BadRequestError("voice_sample_text_too_long", max_length=VOICE_SAMPLE_TEXT_MAX_LENGTH)
-    if not voice:
+    # 声音设计模式以 voice_description 驱动、不用预置音色；其余模式仍要求 voice。
+    design_mode = req.audio_model is not None
+    if design_mode and not description:
+        raise BadRequestError("voice_sample_voice_description_required")
+    if not design_mode and not voice:
         raise BadRequestError("voice_sample_voice_required")
 
     def _sync() -> tuple[dict, str]:
@@ -553,12 +603,19 @@ async def generate_character_voice_sample(
     project, char_name = await asyncio.to_thread(_sync)
     provider_id = await _require_audio_provider_configured(project)
 
+    extra_payload: dict[str, Any] = {"voice": voice}
+    if design_mode:
+        # 声音设计：payload 显式钉住 audio provider/model，执行层据此构造 voicedesign backend。
+        extra_payload["voice_description"] = description
+        extra_payload["audio_provider"] = provider_id
+        extra_payload["audio_model"] = req.audio_model
+
     spec = TaskSpec.from_request(
         task_type="voice_sample",
         media_type="audio",
         resource_id=char_name,
         prompt=text,
-        extra_payload={"voice": voice},
+        extra_payload=extra_payload,
         source="webui",
     )
     queue = get_generation_queue()

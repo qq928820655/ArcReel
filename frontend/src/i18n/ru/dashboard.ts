@@ -326,6 +326,15 @@ export default {
   'voice_sample_not_configured_hint': 'Сначала настройте аудиопровайдера в настройках',
   'voice_sample_modal_title': 'Сгенерировать образец голоса',
   'voice_sample_modal_desc': 'Выберите голос для «{{name}}» и сгенерируйте образец. Подтвердите, чтобы сохранить его как образец голоса персонажа.',
+  'voice_sample_mode_label': 'Способ',
+  'voice_sample_mode_preset': 'Готовый голос',
+  'voice_sample_mode_design': 'Дизайн голоса',
+  'voice_sample_voice_description_label': 'Описание голоса',
+  'voice_sample_voice_description_placeholder':
+    'Опишите желаемый голос, например: низкий мягкий мужской голос средних лет, чуть медленный, слегка хриплый.',
+  'voice_sample_voice_description_hint':
+    'Чем конкретнее описание, тем ближе результат. Описание задаёт голос и не озвучивается.',
+  'voice_sample_voice_description_required': 'Введите описание голоса',
   'voice_sample_voice_label': 'Голос',
   'voice_sample_voice_placeholder': 'Выберите голос',
   'voice_sample_voice_loading': 'Загрузка голосов…',

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import base64
 import logging
-from pathlib import Path
 
 from lib.backends.artifact_download_guard import artifact_http_client
 from lib.backends.audio_backends.base import (
@@ -29,6 +28,8 @@ from lib.infra.retry import with_retry_async
 logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL = "mimo-v2.5-tts"
+VOICE_DESIGN_MODEL = "mimo-v2.5-tts-voicedesign"
+VOICE_CLONE_MODEL = "mimo-v2.5-tts-voiceclone"
 
 #: MiMo 预置音色（``audio.voice``）。``mimo_default`` 由部署集群决定实际音色；
 #: 其余为具体音色名。label 直接用音色名，不编造性别/语言信息。
@@ -103,7 +104,10 @@ class MimoAudioBackend:
     @property
     def capabilities(self) -> set[AudioCapability]:
         # chat completions 协议没有语速参数，不声明 SPEECH_SPEED。
-        return {AudioCapability.TEXT_TO_SPEECH}
+        caps = {AudioCapability.TEXT_TO_SPEECH}
+        if self._model == VOICE_DESIGN_MODEL:
+            caps.add(AudioCapability.VOICE_DESIGN)
+        return caps
 
     def list_voices(self) -> list[VoiceOption]:
         return list(_VOICE_CATALOG)
@@ -120,26 +124,45 @@ class MimoAudioBackend:
             output_path=request.output_path,
         )
 
+    def _build_payload(self, request: AudioSynthesisRequest) -> dict:
+        """按模型拼请求体。三种模型的差异全在 ``messages`` 与 ``audio.voice``：
+
+        - 预置音色：``audio.voice`` 选音色，文本放 assistant。
+        - 声音设计（voicedesign）：无 ``audio.voice``，音色描述放 user、文本放 assistant。
+        - 音色克隆（voiceclone）：``audio.voice`` 是参考音频（本项目不提供该输入）。
+        """
+        if self._model == VOICE_DESIGN_MODEL:
+            description = (request.voice_description or "").strip()
+            if not description:
+                raise RuntimeError("MiMo 声音设计模型需要音色描述（voice_description）")
+            return {
+                "model": self._model,
+                "messages": [
+                    {"role": "user", "content": description},
+                    {"role": "assistant", "content": request.text},
+                ],
+                "audio": {"format": "wav"},
+            }
+        if self._model == DEFAULT_MODEL:
+            return {
+                "model": self._model,
+                "messages": [{"role": "assistant", "content": request.text}],
+                "audio": {"format": "wav", "voice": request.voice},
+            }
+        raise RuntimeError(
+            f"MiMo 模型 {self._model} 需要参考音频输入，通用语音合成请求不支持；"
+            "请使用预置音色 mimo-v2.5-tts 或声音设计 mimo-v2.5-tts-voicedesign。"
+        )
+
     @with_retry_async(retry_if=should_retry_submit)
     async def _request_speech(self, request: AudioSynthesisRequest) -> bytes:
-        # voicedesign / voiceclone 需要额外的音色描述或参考音频，通用 AudioSynthesisRequest
-        # 无法表达这些输入；这两个模型走本后端会得到缺字段的坏请求，直接给出明确错误。
-        if self._model != DEFAULT_MODEL:
-            raise RuntimeError(
-                f"MiMo 模型 {self._model} 需要音色描述或参考音频，"
-                "通用语音合成请求不支持；请使用预置音色模型 mimo-v2.5-tts。"
-            )
-        # 合成文本固定放 assistant；风格描述放 user。本项目暂无风格描述输入，只发合成文本。
-        payload = {
-            "model": self._model,
-            "messages": [{"role": "assistant", "content": request.text}],
-            "audio": {"format": "wav", "voice": request.voice},
-        }
+        payload = self._build_payload(request)
         logger.info(
-            "调用 %s 语音合成 API model=%s voice=%s chars=%d",
+            "调用 %s 语音合成 API model=%s voice=%s desc=%s chars=%d",
             self.name,
             self._model,
-            request.voice,
+            request.voice or "-",
+            "yes" if request.voice_description else "no",
             len(request.text),
         )
         headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}

@@ -315,6 +315,15 @@ export default {
   'voice_sample_modal_title': 'Tạo mẫu giọng đọc tham chiếu',
   'voice_sample_modal_desc':
     'Chọn giọng đọc cho "{{name}}" và tạo một mẫu thử. Xác nhận để lưu làm âm thanh tham chiếu của nhân vật.',
+  'voice_sample_mode_label': 'Cách tạo',
+  'voice_sample_mode_preset': 'Giọng có sẵn',
+  'voice_sample_mode_design': 'Thiết kế giọng',
+  'voice_sample_voice_description_label': 'Mô tả giọng',
+  'voice_sample_voice_description_placeholder':
+    'Mô tả giọng bạn muốn, ví dụ: giọng nam trung niên trầm ấm, tốc độ hơi chậm, hơi khàn.',
+  'voice_sample_voice_description_hint':
+    'Mô tả càng cụ thể, giọng tạo ra càng sát ý. Mô tả chỉ dùng để thiết kế giọng, không được đọc lên.',
+  'voice_sample_voice_description_required': 'Vui lòng nhập mô tả giọng',
   'voice_sample_voice_label': 'Giọng đọc',
   'voice_sample_voice_placeholder': 'Chọn giọng đọc',
   'voice_sample_voice_loading': 'Đang tải danh sách giọng đọc…',

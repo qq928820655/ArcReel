@@ -825,6 +825,7 @@ class MediaGenerator:
         before_commit: Callable[[Path], Awaitable[None]] | None = None,
         commit_staged: Callable[[Path, Path], int | PaidVersionCommit] | None = None,
         target_resource: tuple[str, str] | None = None,
+        voice_description: str | None = None,
         **version_metadata,
     ) -> tuple[Path, int]:
         """
@@ -838,6 +839,7 @@ class MediaGenerator:
             voice: 音色（如 Cherry）
             language_type: 语种，默认 Chinese
             speed: 语速预留（同步模型忽略）
+            voice_description: 声音设计描述；仅支持该能力的 backend 使用，此时 voice 不参与合成
             task_id: 本次合成所属的生成任务；记账据此回指任务，直接调用（无队列任务）留空
             before_submit: 首次 provider 提交紧前执行一次的异步准入钩子
             target_resource: 产物所属的资源（资源类型, 资源 ID），缺省为产物自身；它已被删除时产物进回收站
@@ -882,6 +884,7 @@ class MediaGenerator:
                     voice=voice,
                     language_type=language_type,
                     speed=speed,
+                    voice_description=voice_description,
                 )
                 if before_submit is not None:
                     await before_submit()

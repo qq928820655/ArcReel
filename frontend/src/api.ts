@@ -2800,6 +2800,7 @@ class API {
     provider_id: string | null;
     model: string | null;
     voices: { id: string; label: string }[];
+    voice_design_models?: string[];
   }> {
     return this.request(`/projects/${encodeURIComponent(projectName)}/audio-backend/voices`, {
       signal: options.signal,
@@ -2818,13 +2819,19 @@ class API {
     projectName: string,
     charName: string,
     text: string,
-    voice: string
+    voice: string,
+    options: { voiceDescription?: string; audioModel?: string } = {}
   ): Promise<{ success: boolean; task_id: string; deduped: boolean; message: string }> {
     return this.request(
       `/projects/${encodeURIComponent(projectName)}/characters/${encodeURIComponent(charName)}/voice-sample`,
       {
         method: "POST",
-        body: JSON.stringify({ text, voice }),
+        body: JSON.stringify({
+          text,
+          voice,
+          voice_description: options.voiceDescription ?? null,
+          audio_model: options.audioModel ?? null,
+        }),
       }
     );
   }

@@ -313,6 +313,15 @@ export default {
   'voice_sample_not_configured_hint': 'Configure an audio provider in settings first',
   'voice_sample_modal_title': 'Generate voice reference sample',
   'voice_sample_modal_desc': 'Pick a voice for "{{name}}" and generate a sample. Confirm to save it as the character’s reference audio.',
+  'voice_sample_mode_label': 'Mode',
+  'voice_sample_mode_preset': 'Preset voice',
+  'voice_sample_mode_design': 'Voice design',
+  'voice_sample_voice_description_label': 'Voice description',
+  'voice_sample_voice_description_placeholder':
+    'Describe the voice you want, e.g. a deep, gentle middle-aged male voice, slightly slow, a little hoarse.',
+  'voice_sample_voice_description_hint':
+    'The more specific the description, the closer the result. The description designs the voice and is not spoken.',
+  'voice_sample_voice_description_required': 'Please enter a voice description',
   'voice_sample_voice_label': 'Voice',
   'voice_sample_voice_placeholder': 'Select a voice',
   'voice_sample_voice_loading': 'Loading voices…',

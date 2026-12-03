@@ -293,6 +293,43 @@ class TestGenerateCharacterVoiceSample:
 
         assert res.status_code == 400
 
+    def test_voice_design_enqueues_model_and_description(self, tmp_path, monkeypatch):
+        """声音设计模式：无需 voice，payload 钉住 audio_model 与描述，供执行层构造 voicedesign backend。"""
+        fake_pm = _FakePM(tmp_path / "projects" / "demo")
+        fake_queue = _FakeQueue()
+        client = _client(monkeypatch, fake_pm, fake_queue)
+
+        with client:
+            res = client.post(
+                "/api/v1/projects/demo/characters/艾莉/voice-sample",
+                json={
+                    "text": "你好",
+                    "voice": "",
+                    "voice_description": "低沉温和的中年男声",
+                    "audio_model": "mimo-v2.5-tts-voicedesign",
+                },
+            )
+
+        assert res.status_code == 200
+        payload = fake_queue.calls[0]["payload"]
+        assert payload["voice_description"] == "低沉温和的中年男声"
+        assert payload["audio_model"] == "mimo-v2.5-tts-voicedesign"
+        assert payload["audio_provider"] == fake_queue.calls[0]["provider_id"]
+
+    def test_voice_design_without_description_rejected(self, tmp_path, monkeypatch):
+        fake_pm = _FakePM(tmp_path / "projects" / "demo")
+        fake_queue = _FakeQueue()
+        client = _client(monkeypatch, fake_pm, fake_queue)
+
+        with client:
+            res = client.post(
+                "/api/v1/projects/demo/characters/艾莉/voice-sample",
+                json={"text": "你好", "voice": "", "audio_model": "mimo-v2.5-tts-voicedesign"},
+            )
+
+        assert res.status_code == 400
+        assert fake_queue.calls == []
+
 
 class TestConfirmCharacterVoiceSample:
     def _write_sample(self, project_path: Path, char_name: str, content: bytes = b"fake-wav") -> str:

@@ -950,9 +950,12 @@ async def execute_character_voice_sample_task(
     character_name = validate_asset_name(resource_id)
     text = payload.get("prompt")
     voice = payload.get("voice")
+    voice_description = payload.get("voice_description")
+    design_mode = isinstance(voice_description, str) and bool(voice_description.strip())
     if not isinstance(text, str) or not text.strip():
         raise ValueError("voice sample 任务需要非空 payload.prompt（待合成文本）")
-    if not isinstance(voice, str) or not voice.strip():
+    # 声音设计模式以描述驱动、不用预置音色；其余模式仍要求 voice。
+    if not design_mode and (not isinstance(voice, str) or not voice.strip()):
         raise ValueError("voice sample 任务需要 payload.voice（音色 id）")
     if not task_id:
         # 恒由 worker 经 execute_generation_task 传入队列任务自身 id；缺失说明调用方绕过了
@@ -978,11 +981,12 @@ async def execute_character_voice_sample_task(
     _, version = await generator.generate_audio_async(
         text=text.strip(),
         resource_id=sample_id,
-        voice=voice.strip(),
+        voice=(voice or "").strip(),
         speed=None,
         task_id=task_id,
         # 试听样本属于角色：角色被删时样本进回收站。
         target_resource=("characters", character_name),
+        voice_description=voice_description.strip() if design_mode else None,
     )
 
     audio_rel = resource_relative_path("audio", sample_id)
