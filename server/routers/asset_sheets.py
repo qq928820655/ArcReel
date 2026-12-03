@@ -25,6 +25,7 @@ from lib.generation.generation_queue import get_generation_queue
 from lib.infra.api_errors import NotFoundError
 from lib.project.asset_derivatives import split_derivative_artifact_id
 from lib.project.project_manager import get_project_manager
+from lib.workflow.workflow_state import WorkflowStateService
 from server.auth import CurrentUser
 from server.services.admission.asset_sheet_batch import (
     DERIVATIVE_OWNER_SHEET_MISSING,
@@ -113,8 +114,13 @@ async def get_asset_sheet_status(project_name: str):
             project = manager.load_project(project_name)
         except FileNotFoundError as exc:
             raise NotFoundError("project_not_found", name=project_name) from exc
+        project_path = manager.get_project_path(project_name)
         try:
-            resolver = active_artifact_currency_resolver(manager.get_project_path(project_name), project)
+            resolver = active_artifact_currency_resolver(
+                project_path,
+                project,
+                comparison_cache=WorkflowStateService.shared_comparison_cache_for(project_path),
+            )
         except ArtifactManifestError:
             logger.exception("asset sheet status: artifact manifest unreadable for project %s", project_name)
             resolver = None

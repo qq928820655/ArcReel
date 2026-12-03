@@ -20,6 +20,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from lib.artifacts.artifact_activation import ArtifactComparer, ArtifactCurrencyResolver, RegisteredArtifactResolver
+from lib.artifacts.artifact_currency import ArtifactComparisonCache
 from lib.artifacts.artifact_manifest import ArtifactKey, ArtifactManifestError, ArtifactStatus
 from lib.edit_timeline.errors import EditTimelineError
 from lib.edit_timeline.store import EditTimelineStore
@@ -627,6 +628,39 @@ class WorkflowStateService:
     ] = {}
     _media_collection_cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
+    #: 产物比对结果缓存的进程级容器：按项目路径存一份 ``ArtifactComparisonCache``（绑定最新
+    #: 签名）。摘要投影、制作状态、资产图状态、费用估算各自构造 resolver，对同一批正式文件重复
+    #: 比对；共享这一份缓存后，同一签名下每件产物只真正比对一次。签名变化即重建，不随签名增长。
+    _artifact_comparison_caches: ClassVar[dict[str, ArtifactComparisonCache]] = {}
+    _artifact_comparison_caches_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def _shared_comparison_cache(
+        cls,
+        project_path: Path,
+        signature: tuple[tuple[str, int, int], ...] | None,
+    ) -> ArtifactComparisonCache | None:
+        """取得本项目在当前签名下的共享比对缓存；无签名（无法担保失效）时返回 ``None``。"""
+        if signature is None:
+            return None
+        cache_key = str(project_path.resolve())
+        with cls._artifact_comparison_caches_lock:
+            cache = cls._artifact_comparison_caches.get(cache_key)
+            if cache is None or cache.signature != signature:
+                cache = ArtifactComparisonCache(signature)
+                cls._artifact_comparison_caches[cache_key] = cache
+            return cache
+
+    @classmethod
+    def shared_comparison_cache_for(cls, project_path: Path) -> ArtifactComparisonCache:
+        """按项目当前文件签名取共享比对缓存，供其它读接口（资产图状态等）与摘要/状态复用。
+
+        签名在此现算，保证与本项目文件现状一致；文件一变签名随之不同，缓存整体重建。
+        """
+        cache = cls._shared_comparison_cache(project_path, _project_signature(project_path))
+        assert cache is not None
+        return cache
+
     @classmethod
     def _compute_lock(cls, key: object) -> threading.Lock:
         """取得某缓存键专属的重算锁，按需创建。"""
@@ -649,6 +683,8 @@ class WorkflowStateService:
             cls._status_cache.clear()
         with cls._media_collection_cache_lock:
             cls._media_collection_cache.clear()
+        with cls._artifact_comparison_caches_lock:
+            cls._artifact_comparison_caches.clear()
 
     @staticmethod
     def _artifact_state(
@@ -1060,7 +1096,7 @@ class WorkflowStateService:
         failure = load_migration_verdict(project_path)
         if failure is not None:
             return self._migration_blocked_status(project, failure)
-        shared = self._shared_facts(project_path, project)
+        shared = self._shared_facts(project_path, project, signature)
         status = self._get_status(project_name, project, project_path, episode, shared, signature)
         status.migration_report = visible_migration_report(project_path)
         return status
@@ -1081,7 +1117,7 @@ class WorkflowStateService:
             return []
         if not isinstance(project, dict) or load_migration_verdict(project_path) is not None:
             return []
-        shared = self._shared_facts(project_path, project)
+        shared = self._shared_facts(project_path, project, _project_signature(project_path))
         if shared.blockers:
             return []
         steps: list[EpisodeNextStep] = []
@@ -1190,7 +1226,9 @@ class WorkflowStateService:
             resolver: ArtifactComparer | None = (
                 RegisteredArtifactResolver(project_path, project)
                 if currency == "registered"
-                else ArtifactCurrencyResolver(project_path)
+                else ArtifactCurrencyResolver(
+                    project_path, comparison_cache=self._shared_comparison_cache(project_path, signature)
+                )
             )
         except (ArtifactManifestError, OSError, RuntimeError, TypeError, ValueError):
             # 清单读不出来时不退回「文件存在即产物存在」：本投影一律按 0 件可用报告，
@@ -1401,7 +1439,12 @@ class WorkflowStateService:
             source_remaining=stored_source_remaining(project),
         )
 
-    def _shared_facts(self, project_path: Path, project: dict[str, Any]) -> _SharedWorkflowFacts:
+    def _shared_facts(
+        self,
+        project_path: Path,
+        project: dict[str, Any],
+        signature: tuple[tuple[str, int, int], ...] | None = None,
+    ) -> _SharedWorkflowFacts:
         """一次查询内各集共用的事实。
 
         阻断项只收「项目整体不可用」：创作类型或生成模式读不出（无从判定任何内容），或产物清单读不出。
@@ -1451,7 +1494,9 @@ class WorkflowStateService:
         # never permission to classify artifacts by filesystem existence instead.
         currency: ArtifactCurrencyResolver | None = None
         try:
-            currency = ArtifactCurrencyResolver(project_path)
+            currency = ArtifactCurrencyResolver(
+                project_path, comparison_cache=self._shared_comparison_cache(project_path, signature)
+            )
         except (ArtifactManifestError, OSError, RuntimeError, TypeError, ValueError) as exc:
             blockers.append(
                 WorkflowBlocker(

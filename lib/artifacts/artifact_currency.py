@@ -118,6 +118,33 @@ class RegisteredArtifactResolver:
         return ArtifactComparison(status=ArtifactStatus.CURRENT, artifact_path=observation.artifact_path)
 
 
+class ArtifactComparisonCache:
+    """进程级、按项目签名失效的产物比对结果缓存。
+
+    产物比对是详情页最贵的重复：摘要投影、制作状态、资产图状态、费用估算各自构造 resolver，
+    对同一批正式文件各做一遍比对（单次逐件比对在真实项目上达数秒到十几秒）。它们比对的是同一
+    份「这份产物现在是什么状态」，只是各请求互不知情。此缓存把 ``(产物键, 正式路径) -> 比对
+    结果`` 复用起来，签名变化即整体失效。
+
+    只存比对结果（frozen dataclass，含状态与 blocker），约几十 KB/项目；不存 resolver——它内部
+    的视频基线可达数百 MB。构造时绑定一份签名，读写都校验，避免把旧签名的结果当作新结果返回。
+    """
+
+    def __init__(self, signature: tuple[tuple[str, int, int], ...]) -> None:
+        self._signature = signature
+        self._entries: dict[tuple[ArtifactKey, str], ArtifactComparison] = {}
+
+    @property
+    def signature(self) -> tuple[tuple[str, int, int], ...]:
+        return self._signature
+
+    def get(self, key: ArtifactKey, artifact_path: str) -> ArtifactComparison | None:
+        return self._entries.get((key, artifact_path))
+
+    def put(self, key: ArtifactKey, artifact_path: str, comparison: ArtifactComparison) -> None:
+        self._entries[(key, artifact_path)] = comparison
+
+
 class ArtifactCurrencyResolver:
     """Side-effect-free runtime comparison against canonical target state.
 
@@ -126,8 +153,16 @@ class ArtifactCurrencyResolver:
     does not change this request's answers.
     """
 
-    def __init__(self, project_dir: Path) -> None:
+    def __init__(
+        self,
+        project_dir: Path,
+        *,
+        comparison_cache: ArtifactComparisonCache | None = None,
+    ) -> None:
         self._project_dir = Path(project_dir)
+        # 可选的跨请求共享比对缓存：命中即跳过该件产物的全部比对（观察、基线重建、清单比对）。
+        # 未注入时保持原有「每次请求各自比对」的行为。
+        self._comparison_cache = comparison_cache
         self._shared_versions = SharedVersionMetadata()
         root_planner = TargetStatePlanner(project_dir, shared_versions=self._shared_versions)
         if not project_schema_is_current(root_planner.project):
@@ -161,6 +196,10 @@ class ArtifactCurrencyResolver:
         return planner
 
     def compare(self, key: ArtifactKey, *, artifact_path: str) -> ArtifactComparison:
+        if self._comparison_cache is not None:
+            cached = self._comparison_cache.get(key, artifact_path)
+            if cached is not None:
+                return cached
         # Admission precedes basis reconstruction.  An unclaimed or unsafe
         # formal path is not an input to the planner, so malformed orphan files
         # cannot block the workflow that is responsible for replacing them.
@@ -174,11 +213,16 @@ class ArtifactCurrencyResolver:
             key, observation=self._observe(artifact_path), expected=None, entries=entries
         )
         if admission.status in {ArtifactStatus.MISSING, ArtifactStatus.BLOCKED}:
+            if self._comparison_cache is not None:
+                self._comparison_cache.put(key, artifact_path, admission)
             return admission
         expected = self._planner_for(key).resolve_key(key)
-        return self._manifest.compare_observed_entry(
+        comparison = self._manifest.compare_observed_entry(
             key, observation=self._observe(artifact_path), expected=expected, entries=entries
         )
+        if self._comparison_cache is not None:
+            self._comparison_cache.put(key, artifact_path, comparison)
+        return comparison
 
     def resolve_basis(self, key: ArtifactKey) -> ArtifactBasis | None:
         """Canonical basis of *key* from this resolver's planners; ``None`` when none is derivable."""
@@ -221,6 +265,8 @@ class ArtifactCurrencyResolver:
 def active_artifact_currency_resolver(
     project_dir: Path,
     project: Mapping[str, Any],
+    *,
+    comparison_cache: ArtifactComparisonCache | None = None,
 ) -> ArtifactCurrencyResolver:
     """Return the resolver, refusing a project short of the current schema.
 
@@ -228,6 +274,9 @@ def active_artifact_currency_resolver(
     never reached the current schema has no backfilled claims to read, so it is
     refused with the migration verdict instead of being served from filesystem
     existence.
+
+    ``comparison_cache`` 传入共享比对缓存时，同一签名下已比对过的产物直接复用结果，
+    避免资产图状态与摘要/状态各比一遍。
     """
 
     if not project_schema_is_current(project):
@@ -235,7 +284,7 @@ def active_artifact_currency_resolver(
             f"project schema v{parse_project_schema_version(project)} did not reach v{CURRENT_PROJECT_SCHEMA_VERSION}",
             file="project.json",
         )
-    return ArtifactCurrencyResolver(project_dir)
+    return ArtifactCurrencyResolver(project_dir, comparison_cache=comparison_cache)
 
 
 def resolve_artifact_episode(

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from lib.artifacts.artifact_currency import ArtifactCurrencyResolver
+from lib.artifacts.artifact_currency import ArtifactComparisonCache, ArtifactCurrencyResolver
 from lib.artifacts.artifact_manifest import ArtifactKey, ArtifactManifestError, ArtifactStatus
 from lib.project.resource_paths import resource_relative_path
 from tests.integration.lib.episode_media_support import episodes_with_media
@@ -92,3 +92,23 @@ def test_blocked_versions_are_refused_for_the_next_episode(
 
     with pytest.raises(ArtifactManifestError):
         _compare_video(resolver_after_first_episode, 2)
+
+
+def test_shared_comparison_cache_lets_a_second_resolver_reuse_results(
+    two_episode_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """共享比对缓存后，同一签名下第二个 resolver 直接复用已比对结果，不再解析版本历史。
+
+    摘要投影、制作状态、资产图状态、费用估算各建 resolver 对同一批正式文件重复比对；共享缓存
+    让同一件产物在一轮刷新里只真正比对一次。
+    """
+
+    signature = (("marker", 1, 1),)
+    cache = ArtifactComparisonCache(signature)
+    first = ArtifactCurrencyResolver(two_episode_project, comparison_cache=cache)
+    assert [_compare_video(first, episode) for episode in (1, 2)] == [ArtifactStatus.CURRENT] * 2
+
+    versions_parses = count_versions_parses(monkeypatch)
+    second = ArtifactCurrencyResolver(two_episode_project, comparison_cache=cache)
+    assert [_compare_video(second, episode) for episode in (1, 2)] == [ArtifactStatus.CURRENT] * 2
+    assert versions_parses["parses"] == 0
