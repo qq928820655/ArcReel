@@ -1790,6 +1790,7 @@ export default {
   'endpoint_gemini_video_display': 'Video Google Gemini (Veo)',
   'endpoint_gemini_interactions_video_display': 'Video Google Gemini (Omni)',
   'endpoint_minimax_tts_display': 'MiniMax (Giọng nói)',
+  'endpoint_mimo_tts_display': 'Xiaomi MiMo (Giọng nói)',
   'endpoint_openai_tts_display': 'OpenAI Giọng nói (TTS)',
   'endpoint_dashscope_tts_display': 'Alibaba Model Studio (Giọng nói TTS)',
   'endpoint_dashscope_speech_synthesizer_display': 'Alibaba Model Studio (Giọng nói TTS qwen-audio)',

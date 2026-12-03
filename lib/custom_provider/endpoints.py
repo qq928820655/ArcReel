@@ -29,6 +29,7 @@ from lib.backends.audio_backends.dashscope_speech_synthesizer import (
 )
 from lib.backends.audio_backends.gemini import GeminiAudioBackend
 from lib.backends.audio_backends.minimax import MiniMaxAudioBackend
+from lib.backends.audio_backends.mimo import MimoAudioBackend
 from lib.backends.audio_backends.openai import OpenAIAudioBackend
 from lib.backends.dashscope_shared import dashscope_native_base_url
 from lib.backends.image_backends.ark import SEEDREAM_BACKENDS
@@ -495,6 +496,21 @@ def _build_minimax_tts(
     return CustomAudioBackend(provider_id=provider.provider_id, delegate=delegate, model=model_id)
 
 
+def _build_mimo_tts(provider, model_id: str, path_overrides: PathOverrides = NO_PATH_OVERRIDES) -> CustomAudioBackend:
+    # backend 内部把 base_url 归一化为 {host}/v1，端点拼 /chat/completions
+    base_url = ensure_openai_base_url(provider.base_url)
+    delegate = MimoAudioBackend(
+        api_key=provider.api_key,
+        base_url=base_url,
+        model=model_id,
+        provider_name=provider.provider_id,
+        transport_layer=path_override_layer(
+            _MIMO_TTS_REQUESTS, path_overrides, provider.base_url, base_url, model_id
+        ),
+    )
+    return CustomAudioBackend(provider_id=provider.provider_id, delegate=delegate, model=model_id)
+
+
 def _build_gemini_tts(provider, model_id: str, path_overrides: PathOverrides = NO_PATH_OVERRIDES) -> CustomAudioBackend:
     base_url = ensure_google_base_url(provider.base_url) or None
     delegate = GeminiAudioBackend(
@@ -654,6 +670,8 @@ _OPENAI_IMAGES_GENERATE, _OPENAI_IMAGES_EDIT = _python_requests(
     ("edit", "cp_request_edit", "/images/edits"),
 )
 _OPENAI_TTS_REQUESTS = _python_requests("append_v1", ("generate", "cp_request_generate", "/audio/speech"))
+# 小米 MiMo 的 TTS 复用 chat completions 协议（文本放 assistant、音频在 message.audio.data）
+_MIMO_TTS_REQUESTS = _python_requests("append_v1", ("generate", "cp_request_generate", "/chat/completions"))
 _OPENAI_VIDEO_REQUESTS = _python_requests(
     "append_v1",
     ("submit", "cp_request_submit", "/videos"),
@@ -1120,6 +1138,16 @@ ENDPOINT_REGISTRY: dict[str, EndpointSpec] = {
         request_path_template="/v1/t2a_v2",
         build_backend=_build_minimax_tts,
         requests=_MINIMAX_TTS_REQUESTS,
+    ),
+    "mimo-tts": EndpointSpec(
+        key="mimo-tts",
+        media_type="audio",
+        family="openai",
+        display_name_key="endpoint_mimo_tts_display",
+        request_method="POST",
+        request_path_template="/v1/chat/completions",
+        build_backend=_build_mimo_tts,
+        requests=_MIMO_TTS_REQUESTS,
     ),
     "gemini-tts": EndpointSpec(
         key="gemini-tts",

@@ -1799,6 +1799,7 @@ export default {
   'endpoint_gemini_video_display': 'Gemini 视频 (Veo)',
   'endpoint_gemini_interactions_video_display': 'Gemini 视频 (Omni)',
   'endpoint_minimax_tts_display': 'MiniMax（语音）',
+  'endpoint_mimo_tts_display': '小米 MiMo（语音合成）',
   'endpoint_openai_tts_display': 'OpenAI 语音合成 (TTS)',
   'endpoint_dashscope_tts_display': '阿里百炼（语音合成）',
   'endpoint_dashscope_speech_synthesizer_display': '阿里百炼（qwen-audio 语音合成）',
