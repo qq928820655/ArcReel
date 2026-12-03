@@ -700,6 +700,8 @@ describe("API", () => {
       const requestSpy = vi
         .spyOn(API, "request")
         .mockResolvedValue({ success: true } as never);
+      // send 走慢通道（受理要等 Agent 接纳），单独 spy 以免落到真实 fetch
+      vi.spyOn(API, "requestSlow").mockResolvedValue({ success: true } as never);
 
       await API.getTask("task id");
       await API.listTasks({
@@ -1671,6 +1673,19 @@ describe("API.referenceVideos", () => {
     expect(slowSpy).toHaveBeenCalledWith("/projects/proj/cost-estimate", {
       signal: undefined,
     });
+  });
+
+  it("sendAssistantMessage uses the slow timeout path", async () => {
+    const slowSpy = vi
+      .spyOn(API, "requestSlow")
+      .mockResolvedValue({ status: "accepted", session_id: "s1", entry: {} } as never);
+
+    await API.sendAssistantMessage("proj", "hi", "s1");
+
+    expect(slowSpy).toHaveBeenCalledWith(
+      "/projects/proj/assistant/sessions/send",
+      expect.objectContaining({ method: "POST" })
+    );
   });
 
   it("deleteReferenceVideoUnit returns void on 204", async () => {

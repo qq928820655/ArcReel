@@ -2218,11 +2218,16 @@ class API {
   }
 
   /** 项目层的制作状态：不指定集时，下一步取账本顺序中第一个未完成的集或项目层动作。 */
+  /**
+   * 制作状态。首次（或项目签名变化后的首轮）要全量比对产物，批量生成高峰叠加并发时
+   * 可跑数十秒；套 20 秒会让工作台右段状态与「项目信息」在高峰期误判为加载失败。
+   * 用慢通道留足上界，真正的断线仍由超时兜底。
+   */
   static async getWorkflowStatus(
     projectName: string,
     options: { signal?: AbortSignal } = {}
   ): Promise<WorkflowStatus> {
-    return this.request(`/projects/${encodeURIComponent(projectName)}/workflow-status`, {
+    return this.requestSlow(`/projects/${encodeURIComponent(projectName)}/workflow-status`, {
       signal: options.signal,
     });
   }
@@ -2232,7 +2237,7 @@ class API {
     projectName: string,
     options: { signal?: AbortSignal } = {}
   ): Promise<{ episodes: EpisodeNextStep[] }> {
-    return this.request(`/projects/${encodeURIComponent(projectName)}/workflow-status/episodes`, {
+    return this.requestSlow(`/projects/${encodeURIComponent(projectName)}/workflow-status/episodes`, {
       signal: options.signal,
     });
   }
@@ -3249,6 +3254,11 @@ class API {
     );
   }
 
+  /**
+   * 发送消息。受理确认要等 Agent 侧接纳（服务端 `send_query` 等 CLI 命令循环处理完这条 query），
+   * Agent 正在跑上一轮时消息流持续输出、命令队列要等间隙才排上，受理可能拖到数十秒。
+   * 套 20 秒会误判成失败并触发重试；用慢通道留足上界，真正断线仍由超时兜底。
+   */
   static async sendAssistantMessage(
     projectName: string,
     content: string,
@@ -3256,7 +3266,7 @@ class API {
     images?: ImagePayload[],
     clientKey?: string
   ): Promise<AcceptedMessageResponse> {
-    return this.request(`${this.assistantBase(projectName)}/sessions/send`, {
+    return this.requestSlow(`${this.assistantBase(projectName)}/sessions/send`, {
       method: "POST",
       body: JSON.stringify({
         content,
