@@ -11,6 +11,7 @@ import builtins
 import json
 import os
 import shutil
+import threading
 import zipfile
 from pathlib import Path
 from typing import IO, Any
@@ -704,6 +705,42 @@ def test_verified_summary_opens_each_formal_video_once(tmp_path: Path, monkeypat
     assert opens == dict.fromkeys(names, 1)
 
 
+def test_status_reuses_summary_media_comparisons_within_one_signature(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """摘要算过的单集媒体比对，制作状态在同一签名下直接复用，不再重新打开视频。
+
+    两个接口各建 resolver、各做一遍逐件比对，是详情页最贵的重复；共享比对结果后，状态
+    计算对同一批视频不再触达文件系统。
+    """
+
+    pm, project_path = _make_project(tmp_path, "narration")
+    _episode_with_storyboards(pm, project_path, 3)
+    names = {path.name for path in (project_path / "videos").glob("*.mp4")}
+    assert len(names) == 3
+    service = WorkflowStateService(pm)
+    WorkflowStateService.reset_summary_cache_for_tests()
+
+    # 先算摘要，把这一集的视频比对结果填进共享缓存。
+    summary = service.get_project_summary("demo", currency="verified")
+    assert summary.episodes[0].videos.available == 3
+
+    # 再算制作状态：视频已比对过，不应再次打开视频文件。
+    opens = dict.fromkeys(names, 0)
+    original_os_open = os.open
+
+    def _counted_os_open(path: object, *args: object, **kwargs: object) -> int:
+        if isinstance(path, (str, Path)) and Path(path).name in opens:
+            opens[Path(path).name] += 1
+        return original_os_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _counted_os_open)
+    service.get_status("demo")
+    monkeypatch.undo()
+
+    assert opens == dict.fromkeys(names, 0)
+
+
 def test_verified_summary_does_not_wait_for_a_writer_holding_the_manifest_lock(tmp_path: Path) -> None:
     """写入方持有清单锁期间，项目摘要照常返回：读取不拿清单锁，不等待也不失败。"""
 
@@ -1005,6 +1042,42 @@ def test_verified_summary_is_cached_while_the_project_is_unchanged(
     monkeypatch.undo()
     assert second_parses["parses"] == 0
     assert second.model_dump() == first.model_dump()
+
+
+def test_concurrent_verified_summaries_coalesce_into_one_computation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缓存未命中时，同一项目的并发摘要请求只实际计算一次，其余等待后复用。
+
+    生成高峰下签名频繁变化，缓存几乎每次失效；若并发请求各自全量比对，会把少核机器的线程池
+    压满、拖过客户端超时。单飞锁保证同一签名只算一份。
+    """
+
+    pm, project_path = _make_project(tmp_path, "narration")
+    source_text = "完整原文"
+    _write_source(pm, project_path, source_text)
+    _episode_with_media(pm, project_path, source_text)
+    service = WorkflowStateService(pm)
+    WorkflowStateService.reset_summary_cache_for_tests()
+
+    reset_manifest_read_cache_for_tests()
+    parses = count_manifest_parses(monkeypatch)
+
+    # 多个线程同时请求同一项目：无论多少并发，清单只应被完整解析一次。
+    barrier = threading.Barrier(8)
+
+    def _request() -> None:
+        barrier.wait()
+        service.get_project_summary("demo")
+
+    threads = [threading.Thread(target=_request) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    monkeypatch.undo()
+
+    assert parses["parses"] == 1
 
 
 def test_verified_summary_cache_is_invalidated_by_project_changes(tmp_path: Path) -> None:

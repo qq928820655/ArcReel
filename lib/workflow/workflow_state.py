@@ -446,6 +446,14 @@ def _empty_collection() -> dict[str, list[str]]:
     return {"current_ids": [], "missing_ids": [], "stale_ids": []}
 
 
+def _copy_collection(collection: Mapping[str, Any]) -> dict[str, Any]:
+    """复制一份媒体集合（含 ``state`` 等标量），供缓存存取时隔离调用方就地修改。"""
+    copied: dict[str, Any] = {}
+    for key, value in collection.items():
+        copied[key] = list(value) if isinstance(value, list) else value
+    return copied
+
+
 def _not_applicable_collection() -> dict[str, Any]:
     return {"state": "not_applicable", **_empty_collection()}
 
@@ -600,16 +608,47 @@ class WorkflowStateService:
     _status_cache: ClassVar[dict[tuple[str, int | None], _StatusCacheEntry]] = {}
     _status_cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
+    #: 单飞锁：同一缓存键在重算期间只允许一个线程实际计算，其余线程在锁上等待，待其写回
+    #: 缓存后复用，而不是各自并发重算。批量生成高峰下文件签名频繁变化，摘要/状态缓存几乎
+    #: 每次请求都失效；没有这层保护时，N 个并发请求会各跑一遍 6-25s 的全量比对，在少核机器
+    #: 上叠加排队，把详情接口拖过客户端超时（实测并发 6 份时单次 100-400s）。锁按项目路径
+    #: 粒度持有，不同项目互不阻塞；重算在锁内进行，命中在锁外快路径完成。
+    _compute_locks_guard: ClassVar[threading.Lock] = threading.Lock()
+    _compute_locks: ClassVar[dict[object, threading.Lock]] = {}
+
+    #: 单集单类产物比对结果的进程级缓存，键为 ``(项目路径, 集号, 字段)``，值为
+    #: ``(签名, 集合副本, 诊断副本)``。摘要投影与制作状态都要对同一批媒体做逐件比对，二者
+    #: 用各自的 resolver 实例、各自重建基线，实测同一项目上重复了 500+ 次视频比对、单次要
+    #: 10-20s。此缓存把「同一签名下这集这类产物各是什么状态」复用起来：摘要先算过，制作状态
+    #: 直接取，反之亦然。值只有 id 列表与诊断，约 7KB/项目——不能缓存整个 resolver，那会常驻
+    #: 近 800MB。键不含签名、只存最新一份，签名变化时按新签名重算并覆盖，不随签名增长。
+    _media_collection_cache: ClassVar[
+        dict[tuple[str, int, str], tuple[tuple[tuple[str, int, int], ...], dict[str, Any], tuple[WorkflowBlocker, ...]]]
+    ] = {}
+    _media_collection_cache_lock: ClassVar[threading.Lock] = threading.Lock()
+
+    @classmethod
+    def _compute_lock(cls, key: object) -> threading.Lock:
+        """取得某缓存键专属的重算锁，按需创建。"""
+        with cls._compute_locks_guard:
+            lock = cls._compute_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                cls._compute_locks[key] = lock
+            return lock
+
     def __init__(self, project_manager: ProjectManager):
         self.pm = project_manager
 
     @classmethod
     def reset_summary_cache_for_tests(cls) -> None:
-        """测试隔离用：清空摘要与状态缓存，不改变生产行为。"""
+        """测试隔离用：清空摘要、状态与媒体比对缓存，不改变生产行为。"""
         with cls._summary_cache_lock:
             cls._summary_cache.clear()
         with cls._status_cache_lock:
             cls._status_cache.clear()
+        with cls._media_collection_cache_lock:
+            cls._media_collection_cache.clear()
 
     @staticmethod
     def _artifact_state(
@@ -881,9 +920,8 @@ class WorkflowStateService:
             return {"state": "blocked", "path": path}, [], kind
         return {"state": state, "path": path}, raw_items, kind
 
-    @classmethod
     def _media_collection(
-        cls,
+        self,
         project_path: Path,
         items: list[dict[str, Any]],
         kind: str | None,
@@ -892,10 +930,26 @@ class WorkflowStateService:
         episode: int,
         resolver: ArtifactComparer | None,
         issues: list[WorkflowBlocker],
+        signature: tuple[tuple[str, int, int], ...] | None,
     ) -> dict[str, Any]:
+        """对一集某类媒体逐件比对，返回 current / missing / stale 三类 id。
+
+        结果按 ``(项目路径, 集号, 字段)`` 进程级缓存：摘要投影与制作状态对同一批媒体重复比对，
+        单次 10-20s。同一签名下命中即复用（``signature`` 为 ``None`` 时禁用缓存，供无签名
+        上下文的调用方显式跳过）。诊断随结果一起缓存，命中时回放到调用方的 ``issues``。
+        """
         collection: dict[str, Any] = _empty_collection()
         if kind is None:
             return collection
+        cache_key = (str(project_path.resolve()), episode, field)
+        if signature is not None:
+            with self._media_collection_cache_lock:
+                cached = self._media_collection_cache.get(cache_key)
+            if cached is not None and cached[0] == signature:
+                _, cached_collection, cached_issues = cached
+                issues.extend(cached_issues)
+                return _copy_collection(cached_collection)
+        collected_issues: list[WorkflowBlocker] = []
         id_field = SKELETONS[kind].id_field
         for item in items:
             resource_id = item.get(id_field)
@@ -913,16 +967,24 @@ class WorkflowStateService:
                     if field == "video_clip"
                     else ArtifactKey.episode_audio(episode, resource_id)
                 )
-                cls._classify_artifact(
+                self._classify_artifact(
                     collection,
                     resolver=resolver,
                     key=key,
                     artifact_path=artifact_path,
                     resource_id=resource_id,
-                    issues=issues,
+                    issues=collected_issues,
                 )
             else:
                 collection["missing_ids"].append(resource_id)
+        issues.extend(collected_issues)
+        if signature is not None:
+            with self._media_collection_cache_lock:
+                self._media_collection_cache[cache_key] = (
+                    signature,
+                    _copy_collection(collection),
+                    tuple(collected_issues),
+                )
         return collection
 
     def get_status(self, project_name: str, episode: int | None = None) -> WorkflowStatus:
@@ -931,25 +993,51 @@ class WorkflowStateService:
         签名只读文件元数据、已剪枝运行时目录（见 ``_project_signature``），项目实质变化时
         立即失效；无变化期间复用，避免详情页随每次快照 / 任务变化都触发 6-25s 全量比对。
         迁移失败、项目数据不可读等分支同样缓存——它们同样是签名的确定函数。
+
+        并发语义与 ``_cached_verified_summary`` 一致：未命中后在项目级单飞锁内复查最新签名
+        与缓存再决定是否重算，等待者复用先算完的结果，不各自跑全量比对。
         """
         project_path = self.pm.get_project_path(project_name)
         cache_key = (str(project_path.resolve()), episode)
         signature = _project_signature(project_path)
-        now = time.monotonic()
+        cached = self._status_cache_hit(cache_key, signature)
+        if cached is not None:
+            return cached
+        with self._compute_lock(("status", cache_key)):
+            signature = _project_signature(project_path)
+            cached = self._status_cache_hit(cache_key, signature)
+            if cached is not None:
+                return cached
+            status = self._compute_status(project_name, project_path, episode, signature)
+            with self._status_cache_lock:
+                self._status_cache[cache_key] = _StatusCacheEntry(
+                    signature=signature, status=status, stored_at=time.monotonic()
+                )
+            return status.model_copy(deep=True)
+
+    def _status_cache_hit(
+        self,
+        cache_key: tuple[str, int | None],
+        signature: tuple[tuple[str, int, int], ...],
+    ) -> WorkflowStatus | None:
+        """缓存命中判定：签名一致且未过 TTL 时返回状态副本，否则返回 ``None``。"""
         with self._status_cache_lock:
             cached = self._status_cache.get(cache_key)
             if (
                 cached is not None
                 and cached.signature == signature
-                and now - cached.stored_at < _SUMMARY_CACHE_TTL_SECONDS
+                and time.monotonic() - cached.stored_at < _SUMMARY_CACHE_TTL_SECONDS
             ):
                 return cached.status.model_copy(deep=True)
-        status = self._compute_status(project_name, project_path, episode)
-        with self._status_cache_lock:
-            self._status_cache[cache_key] = _StatusCacheEntry(signature=signature, status=status, stored_at=now)
-        return status.model_copy(deep=True)
+            return None
 
-    def _compute_status(self, project_name: str, project_path: Path, episode: int | None) -> WorkflowStatus:
+    def _compute_status(
+        self,
+        project_name: str,
+        project_path: Path,
+        episode: int | None,
+        signature: tuple[tuple[str, int, int], ...] | None = None,
+    ) -> WorkflowStatus:
         try:
             project: Any = self.pm.load_project(project_name)
             if not isinstance(project, dict):
@@ -973,7 +1061,7 @@ class WorkflowStateService:
         if failure is not None:
             return self._migration_blocked_status(project, failure)
         shared = self._shared_facts(project_path, project)
-        status = self._get_status(project_name, project, project_path, episode, shared)
+        status = self._get_status(project_name, project, project_path, episode, shared, signature)
         status.migration_report = visible_migration_report(project_path)
         return status
 
@@ -1041,28 +1129,48 @@ class WorkflowStateService:
     ) -> ProjectSummary:
         """按项目文件签名复用最近的 ``verified`` 摘要。
 
-        签名不变且未过 TTL 时直接返回缓存；任一不成立就重算并写回。签名只读文件元数据
-        （见 ``_project_signature``），代价远低于一次全量比对。``preloaded_scripts`` 只影响
-        剧本读取的来源、不改变摘要内容，故不进缓存键——缓存命中时调用方已读好的剧本被忽略，
-        换来的是避免一次重复比对，这是此处想要的取舍。
+        签名不变且未过 TTL 时直接返回缓存；任一不成立就在项目级单飞锁内重算并写回。签名只读
+        文件元数据（见 ``_project_signature``），代价远低于一次全量比对。``preloaded_scripts``
+        只影响剧本读取的来源、不改变摘要内容，故不进缓存键——缓存命中时调用方已读好的剧本被
+        忽略，换来的是避免一次重复比对，这是此处想要的取舍。
+
+        并发语义：未命中后先取项目锁，进入临界区再重算一次签名并复查缓存——在等锁期间可能已
+        有别的线程按同一签名算好写回，此时直接复用，避免 N 个并发请求各跑一遍全量比对。锁内
+        重算的签名是等锁后的最新值，不会把等待前的旧签名结果当作新结果返回。
         """
 
         project_path = self.pm.get_project_path(project_name)
-        signature = _project_signature(project_path)
         cache_key = str(project_path.resolve())
-        now = time.monotonic()
+        signature = _project_signature(project_path)
+        cached = self._summary_cache_hit(cache_key, signature)
+        if cached is not None:
+            return cached
+        with self._compute_lock(("summary", cache_key)):
+            # 等锁期间可能已被别的线程算好：按最新签名复查一次，命中即复用。
+            signature = _project_signature(project_path)
+            cached = self._summary_cache_hit(cache_key, signature)
+            if cached is not None:
+                return cached
+            summary = self._compute_project_summary(
+                project_name, preloaded_scripts=preloaded_scripts, currency="verified", signature=signature
+            )
+            with self._summary_cache_lock:
+                self._summary_cache[cache_key] = _SummaryCacheEntry(
+                    signature=signature, summary=summary, stored_at=time.monotonic()
+                )
+            return summary
+
+    def _summary_cache_hit(self, cache_key: str, signature: tuple[tuple[str, int, int], ...]) -> ProjectSummary | None:
+        """缓存命中判定：签名一致且未过 TTL 时返回摘要，否则返回 ``None``。"""
         with self._summary_cache_lock:
             cached = self._summary_cache.get(cache_key)
             if (
                 cached is not None
                 and cached.signature == signature
-                and now - cached.stored_at < _SUMMARY_CACHE_TTL_SECONDS
+                and time.monotonic() - cached.stored_at < _SUMMARY_CACHE_TTL_SECONDS
             ):
                 return cached.summary
-        summary = self._compute_project_summary(project_name, preloaded_scripts=preloaded_scripts, currency="verified")
-        with self._summary_cache_lock:
-            self._summary_cache[cache_key] = _SummaryCacheEntry(signature=signature, summary=summary, stored_at=now)
-        return summary
+            return None
 
     def _compute_project_summary(
         self,
@@ -1070,6 +1178,7 @@ class WorkflowStateService:
         *,
         preloaded_scripts: Mapping[str, dict[str, Any]] | None,
         currency: ProjectSummaryCurrency,
+        signature: tuple[tuple[str, int, int], ...] | None = None,
     ) -> ProjectSummary:
         project = self.pm.load_project(project_name)
         project_path = self.pm.get_project_path(project_name)
@@ -1097,6 +1206,7 @@ class WorkflowStateService:
                 entry,
                 resolver=resolver,
                 preloaded_scripts=preloaded_scripts,
+                signature=signature,
             )
             for number, entry in episodes
         ]
@@ -1134,6 +1244,7 @@ class WorkflowStateService:
         *,
         resolver: ArtifactComparer | None,
         preloaded_scripts: Mapping[str, dict[str, Any]] | None,
+        signature: tuple[tuple[str, int, int], ...] | None = None,
     ) -> EpisodeSummary:
         script_status = self._episode_script_status(project, project_path, number, entry, resolver)
         items: list[dict[str, Any]] = []
@@ -1160,6 +1271,7 @@ class WorkflowStateService:
                     episode=number,
                     resolver=resolver,
                     issues=[],
+                    signature=signature,
                 ),
                 total=len(items),
             )
@@ -1175,6 +1287,7 @@ class WorkflowStateService:
                 episode=number,
                 resolver=resolver,
                 issues=[],
+                signature=signature,
             ),
             total=len(items),
         )
@@ -1379,6 +1492,7 @@ class WorkflowStateService:
         project_path: Path,
         episode: int | None,
         shared: _SharedWorkflowFacts,
+        signature: tuple[tuple[str, int, int], ...] | None = None,
     ) -> WorkflowStatus:
         mode = project.get("content_mode")
         if episode is not None and (isinstance(episode, bool) or episode < 1):
@@ -1398,13 +1512,13 @@ class WorkflowStateService:
             )
         if mode == "ad":
             selected = next((pair for pair in shared.episodes if pair[0] == 1), (1, {}))
-            return self._episode_status(project_name, project, project_path, shared, selected)
+            return self._episode_status(project_name, project, project_path, shared, selected, signature)
         if episode is None:
-            return self._next_episode_status(project_name, project, project_path, shared)
+            return self._next_episode_status(project_name, project, project_path, shared, signature)
         selected = next((pair for pair in shared.episodes if pair[0] == episode), None)
         if selected is not None:
-            return self._episode_status(project_name, project, project_path, shared, selected)
-        status = self._next_episode_status(project_name, project, project_path, shared)
+            return self._episode_status(project_name, project, project_path, shared, selected, signature)
+        status = self._next_episode_status(project_name, project, project_path, shared, signature)
         status.issues.append(
             WorkflowBlocker(
                 code="episode_unavailable",
@@ -1420,6 +1534,7 @@ class WorkflowStateService:
         project: dict[str, Any],
         project_path: Path,
         shared: _SharedWorkflowFacts,
+        signature: tuple[tuple[str, int, int], ...] | None = None,
     ) -> WorkflowStatus:
         """没有指定集时：取账本顺序中第一个未完成、且集规划状态不是 stale 的集。
 
@@ -1432,7 +1547,7 @@ class WorkflowStateService:
         first_stale: WorkflowStatus | None = None
         any_complete = False
         for pair in shared.episodes:
-            status = self._episode_status(project_name, project, project_path, shared, pair)
+            status = self._episode_status(project_name, project, project_path, shared, pair, signature)
             first = first or status
             if status.content is not None and status.content.episode_plan_stale:
                 first_stale = first_stale or status
@@ -1740,6 +1855,7 @@ class WorkflowStateService:
         project_path: Path,
         shared: _SharedWorkflowFacts,
         selected: tuple[int, dict[str, Any]],
+        signature: tuple[tuple[str, int, int], ...] | None = None,
     ) -> WorkflowStatus:
         """一集的内容现状、各 AI 操作的准入与建议的下一步（顺序见 ``docs/adr/0091`` 与 Spec）。"""
         number, entry = selected
@@ -1854,6 +1970,7 @@ class WorkflowStateService:
                     episode=number,
                     resolver=shared.currency,
                     issues=issues,
+                    signature=signature,
                 )
                 if generation_mode == "storyboard"
                 else _not_applicable_collection()
@@ -1866,6 +1983,7 @@ class WorkflowStateService:
                 episode=number,
                 resolver=shared.currency,
                 issues=issues,
+                signature=signature,
             )
             # 旁白配音只作为信息报告，不参与下一步：缺 TTS 不拦剪辑，补 TTS 由用户显式发起（见
             # generate_narration_audio）；后期配音项目不需要 TTS，不报缺口。读不出的配音状态只落在集合的
@@ -1879,6 +1997,7 @@ class WorkflowStateService:
                     episode=number,
                     resolver=shared.currency,
                     issues=[],
+                    signature=signature,
                 )
                 if mode == "narration"
                 and generation_mode == "storyboard"
