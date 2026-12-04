@@ -235,9 +235,13 @@ export function VoiceSampleButton({
     }
     setConfirming(true);
     try {
-      await track(API.confirmCharacterVoiceSample(projectName, characterName, taskId).then(() => onSaved()));
+      // 确认只负责把样本提升为角色参考音频；随后刷新项目是全量读（大项目在摘要缓存
+      // 失效时可达数十秒）。刷新不该拖住弹窗关闭与按钮 loading——写入已提交，刷新失败
+      // 由 refreshAfterWrite 自己提示。故 await 到确认返回即收尾，刷新放后台进行。
+      await track(API.confirmCharacterVoiceSample(projectName, characterName, taskId));
       setOpen(false);
       setTaskId(null);
+      void onSaved();
     } catch (err) {
       useAppStore.getState().pushToast(errMsg(err), "error");
     } finally {
