@@ -366,6 +366,9 @@ class TestConfirmCharacterVoiceSample:
         body = res.json()
         assert body["success"] is True
         assert body["path"] == "characters/refs_audio/艾莉.wav"
+        # 返回落盘文件的 mtime 指纹，供前端局部更新时做 cache-bust。
+        assert isinstance(body["fingerprint"], int)
+        assert body["fingerprint"] == (project_path / "characters" / "refs_audio" / "艾莉.wav").stat().st_mtime_ns
         assert fake_pm.updated_audio_refs == [("艾莉", "characters/refs_audio/艾莉.wav")]
         assert (project_path / "characters" / "refs_audio" / "艾莉.wav").read_bytes() == b"fake-wav"
 

@@ -171,7 +171,7 @@ describe("资产详情 Sheet", () => {
 
   it("rechecks occupancy before confirming a TTS sample and shares the confirmation write with the sheet", async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<{ success: boolean; path: string; url: string }>();
+    const pending = createDeferred<{ success: boolean; path: string; url: string; fingerprint: number }>();
     useConfigStatusStore.setState({ availableMediaTypes: ["audio"] });
     vi.spyOn(API, "getAudioBackendVoices").mockResolvedValue({ configured: true, provider_id: "dashscope", model: "tts", voices: [{ id: "Cherry", label: "芊悦" }] });
     vi.spyOn(API, "generateCharacterVoiceSample").mockResolvedValue({ success: true, task_id: "sample-1", deduped: false, message: "" });
@@ -197,7 +197,7 @@ describe("资产详情 Sheet", () => {
     expect(within(sheet).getByRole("button", { name: "重命名", hidden: true })).toBeDisabled();
     await user.keyboard("{Escape}");
     expect(screen.getByRole("dialog", { name: "生成语音参考样本" })).toBeInTheDocument();
-    await act(() => pending.resolve({ success: true, path: "characters/refs_audio/林夕.wav", url: "/audio.wav" }));
+    await act(() => pending.resolve({ success: true, path: "characters/refs_audio/林夕.wav", url: "/audio.wav", fingerprint: 1 }));
     expect(within(sheet).getByRole("button", { name: "重命名" })).toBeEnabled();
   });
 

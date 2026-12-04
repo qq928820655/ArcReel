@@ -24,7 +24,7 @@ describe("VoiceSampleButton", () => {
     setAudioConfigured(false);
     const spy = vi.spyOn(API, "getAudioBackendVoices");
     render(
-      <VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />,
+      <VoiceSampleButton projectName="demo" characterName="艾莉" />,
     );
 
     const button = screen.getByRole("button", { name: "用 TTS 生成参考音频" });
@@ -47,7 +47,7 @@ describe("VoiceSampleButton", () => {
     });
 
     render(
-      <VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />,
+      <VoiceSampleButton projectName="demo" characterName="艾莉" />,
     );
 
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
@@ -61,7 +61,7 @@ describe("VoiceSampleButton", () => {
   it("stays disabled while the character is busy with another task", () => {
     setAudioConfigured(true);
     render(
-      <VoiceSampleButton projectName="demo" characterName="艾莉" busy onSaved={vi.fn()} />,
+      <VoiceSampleButton projectName="demo" characterName="艾莉" busy />,
     );
     expect(screen.getByRole("button", { name: /用 TTS 生成参考音频/ })).toBeDisabled();
   });
@@ -79,7 +79,7 @@ describe("VoiceSampleButton", () => {
       deduped: false,
     });
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -134,7 +134,7 @@ describe("VoiceSampleButton", () => {
       deduped: false,
     });
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -191,7 +191,7 @@ describe("VoiceSampleButton", () => {
     });
     vi.spyOn(generationActions, "enqueueCharacterVoiceSample").mockReturnValue(enqueuePromise);
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -244,7 +244,7 @@ describe("VoiceSampleButton", () => {
       deduped: false,
     });
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -293,7 +293,7 @@ describe("VoiceSampleButton", () => {
     });
     vi.spyOn(generationActions, "enqueueCharacterVoiceSample").mockReturnValue(enqueuePromise);
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -339,7 +339,7 @@ describe("VoiceSampleButton", () => {
       deduped: false,
     });
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");
@@ -389,7 +389,7 @@ describe("VoiceSampleButton", () => {
       deduped: false,
     });
 
-    render(<VoiceSampleButton projectName="demo" characterName="艾莉" onSaved={vi.fn()} />);
+    render(<VoiceSampleButton projectName="demo" characterName="艾莉" />);
     fireEvent.click(screen.getByRole("button", { name: /用 TTS 生成参考音频/ }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "音色" })).toHaveTextContent("芊悦 · 阳光正向的自然年轻女声");

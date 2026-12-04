@@ -2846,7 +2846,7 @@ class API {
     projectName: string,
     charName: string,
     taskId: string
-  ): Promise<{ success: boolean; path: string; url: string }> {
+  ): Promise<{ success: boolean; path: string; url: string; fingerprint: number }> {
     return this.request(
       `/projects/${encodeURIComponent(projectName)}/characters/${encodeURIComponent(charName)}/voice-sample/confirm`,
       {

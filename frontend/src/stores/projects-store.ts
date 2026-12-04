@@ -69,6 +69,20 @@ interface ProjectsState {
   updateAssetFingerprints: (fps: Record<string, number>) => void;
   getAssetFingerprint: (path: string) => number | null;
   /**
+   * 局部更新某个角色的参考音频指针与指纹，不触发全量 getProject。
+   *
+   * 参考音频是「按名拥有」的单个字段（见后端 install_character_reference_audio），写入后
+   * 只需改这一个字段 + 该文件指纹即可让详情与卡片反映新音频；全量刷新会重算项目摘要
+   * （verified 口径大项目可达数十秒），不该为一次字段更新付出这个代价。
+   * 项目已切走或角色不存在时静默忽略——写入仍已提交，下一次自然刷新会收敛。
+   */
+  patchCharacterReferenceAudio: (
+    projectName: string,
+    charName: string,
+    refPath: string,
+    fingerprint: number,
+  ) => void;
+  /**
    * 刷新当前项目数据到 store，返回结果判别式联合（见 {@link RefreshProjectResult}）。
    *
    * 单一入口收敛此前各调用点分散的刷新语义，消除「两入口同时刷新时后完成者盖住
@@ -239,6 +253,26 @@ export const useProjectsStore = create<ProjectsState>((set, get) => {
     updateAssetFingerprints: (fps) =>
       set((s) => ({ assetFingerprints: { ...s.assetFingerprints, ...fps } })),
     getAssetFingerprint: (path) => get().assetFingerprints[path] ?? null,
+    patchCharacterReferenceAudio: (projectName, charName, refPath, fingerprint) =>
+      set((s) => {
+        // 只在当前项目匹配时落地：写入提交后用户可能已切走，别把旧项目的数据写进新项目。
+        if (s.currentProjectName !== projectName || s.currentProjectData === null) return {};
+        const characters = s.currentProjectData.characters;
+        const current = characters?.[charName];
+        if (!current) return {};
+        return {
+          currentProjectData: {
+            ...s.currentProjectData,
+            characters: { ...characters, [charName]: { ...current, reference_audio: refPath } },
+          },
+          // 派生视图按修订号重算，局部更新同样要递增，否则详情/卡片可能沿用旧派生值。
+          projectSnapshotRevisions: {
+            ...s.projectSnapshotRevisions,
+            [projectName]: (s.projectSnapshotRevisions[projectName] ?? 0) + 1,
+          },
+          assetFingerprints: { ...s.assetFingerprints, [refPath]: fingerprint },
+        };
+      }),
 
     refreshProject: (name, options) => {
       if (!name) return Promise.resolve("cancelled");

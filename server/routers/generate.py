@@ -717,12 +717,14 @@ async def confirm_character_voice_sample(
                 char_name,
             )
 
-        return {"path": ref_audio_rel}
+        return {"path": ref_audio_rel, "fingerprint": target_path.stat().st_mtime_ns}
 
     saved = await run_sync_transaction(_sync)
     return {
         "success": True,
         "path": saved["path"],
+        # 供前端局部更新时做内容寻址 cache-bust；同一路径 wav→wav 替换时靠它感知字节已变。
+        "fingerprint": saved["fingerprint"],
         "url": f"/api/v1/files/{project_name}/{saved['path']}",
     }
 

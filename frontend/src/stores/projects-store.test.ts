@@ -505,3 +505,54 @@ describe("projects-store refreshProject", () => {
     expect(await pStaleA).toBe("cancelled");
   });
 });
+
+describe("projects-store patchCharacterReferenceAudio", () => {
+  beforeEach(() => {
+    useProjectsStore.setState(useProjectsStore.getInitialState(), true);
+    useAppStore.setState(useAppStore.getInitialState(), true);
+  });
+
+  function projectWithCharacter(): ProjectData {
+    const project = makeProject("Demo");
+    project.characters = { 艾莉: { description: "x" } };
+    return project;
+  }
+
+  it("局部更新角色参考音频指针与指纹，不发起 getProject", () => {
+    const spy = vi.spyOn(API, "getProject");
+    useProjectsStore.getState().setCurrentProject("demo", projectWithCharacter(), {}, {});
+    const revBefore = useProjectsStore.getState().projectSnapshotRevisions["demo"];
+
+    useProjectsStore
+      .getState()
+      .patchCharacterReferenceAudio("demo", "艾莉", "characters/refs_audio/艾莉.wav", 123);
+
+    const state = useProjectsStore.getState();
+    expect(state.currentProjectData?.characters["艾莉"].reference_audio).toBe("characters/refs_audio/艾莉.wav");
+    expect(state.getAssetFingerprint("characters/refs_audio/艾莉.wav")).toBe(123);
+    expect(state.projectSnapshotRevisions["demo"]).toBe(revBefore + 1);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("项目不匹配时忽略，不污染当前项目数据", () => {
+    useProjectsStore.getState().setCurrentProject("demo", projectWithCharacter(), {}, {});
+    const before = useProjectsStore.getState().currentProjectData;
+
+    useProjectsStore
+      .getState()
+      .patchCharacterReferenceAudio("other", "艾莉", "characters/refs_audio/艾莉.wav", 123);
+
+    expect(useProjectsStore.getState().currentProjectData).toBe(before);
+  });
+
+  it("角色不存在时忽略", () => {
+    useProjectsStore.getState().setCurrentProject("demo", projectWithCharacter(), {}, {});
+    const before = useProjectsStore.getState().currentProjectData;
+
+    useProjectsStore
+      .getState()
+      .patchCharacterReferenceAudio("demo", "不存在", "characters/refs_audio/x.wav", 123);
+
+    expect(useProjectsStore.getState().currentProjectData).toBe(before);
+  });
+});

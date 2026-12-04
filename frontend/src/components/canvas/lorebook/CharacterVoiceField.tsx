@@ -216,7 +216,7 @@ export function CharacterVoiceField({
       {readOnly ? null : (
         <>
           <div>
-            <VoiceSampleButton projectName={projectName} characterName={name} busy={disabled} onSaved={refresh} />
+            <VoiceSampleButton projectName={projectName} characterName={name} busy={disabled} />
           </div>
           <input
             ref={inputRef}

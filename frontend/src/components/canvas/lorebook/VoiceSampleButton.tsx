@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { useAppStore } from "@/stores/app-store";
 import { useConfigStatusStore } from "@/stores/config-status-store";
+import { useProjectsStore } from "@/stores/projects-store";
 import { useTasksStore } from "@/stores/tasks-store";
 import type { TaskItem } from "@/types";
 import { isAssetBusy, useAssetBusyNames } from "./assetBusyGuard";
@@ -40,19 +41,17 @@ interface VoiceSampleButtonProps {
   characterName: string;
   /** 详情编辑器里其它生成/写入占用中：禁用入口 */
   busy?: boolean;
-  /** 确认保存成功后触发，供调用方重新加载角色资产 */
-  onSaved: () => Promise<unknown> | void;
 }
 
 /**
  * 角色详情「声音」区块的 TTS 试听样本入口：选音色 → 编辑默认文案 → 生成 → 试听 → 确认落资产。
  * 取消/关闭弹窗不落资产——只有点击「确认并保存」才把已生成样本提升为角色 reference_audio。
+ * 确认成功后局部更新项目 store 的该角色参考音频，不触发全量项目刷新。
  */
 export function VoiceSampleButton({
   projectName,
   characterName,
   busy = false,
-  onSaved,
 }: VoiceSampleButtonProps) {
   const { t } = useTranslation("dashboard");
   const track = useTrackWrite();
@@ -235,13 +234,14 @@ export function VoiceSampleButton({
     }
     setConfirming(true);
     try {
-      // 确认只负责把样本提升为角色参考音频；随后刷新项目是全量读（大项目在摘要缓存
-      // 失效时可达数十秒）。刷新不该拖住弹窗关闭与按钮 loading——写入已提交，刷新失败
-      // 由 refreshAfterWrite 自己提示。故 await 到确认返回即收尾，刷新放后台进行。
-      await track(API.confirmCharacterVoiceSample(projectName, characterName, taskId));
+      // 确认返回里带了新参考音频路径与指纹：直接局部更新 store 即可让详情与卡片反映新
+      // 音频，不必再全量 getProject——后者按 verified 口径重算项目摘要，大项目可达数十秒。
+      const res = await track(API.confirmCharacterVoiceSample(projectName, characterName, taskId));
+      useProjectsStore
+        .getState()
+        .patchCharacterReferenceAudio(projectName, characterName, res.path, res.fingerprint);
       setOpen(false);
       setTaskId(null);
-      void onSaved();
     } catch (err) {
       useAppStore.getState().pushToast(errMsg(err), "error");
     } finally {
