@@ -387,8 +387,12 @@ async def _derive_execution_model_for_enqueue(
 I2I_ONLY_TASK_TYPES: frozenset[str] = frozenset({"image_edit", DERIVATIVE_TASK_TYPE})
 
 ACTIVE_TASK_STATUSES = ("queued", "running")
-TASK_WORKER_LEASE_TTL_SEC = 10.0
-TASK_WORKER_HEARTBEAT_SEC = 3.0
+# lease 的有效期与续约心跳。事件循环在负载高峰会被大量 to_thread 完成回调短时饿死，续约协程
+# 因而可能晚几秒才轮到；ttl 只有 10s 时一次 10s+ 的卡顿就让 lease 过期，前端入队被误判成
+# worker offline。放宽到 30s（心跳仍 5s，正常时每 5s 推进一次），配合 is_worker_online 的
+# updated_at grace，卡顿不再触发误报；真死机时 updated_at 停止推进，超过 grace 仍判离线。
+TASK_WORKER_LEASE_TTL_SEC = 30.0
+TASK_WORKER_HEARTBEAT_SEC = 5.0
 TASK_POLL_INTERVAL_SEC = 1.0
 
 _QUEUE_LOCK = threading.Lock()
@@ -840,10 +844,10 @@ class GenerationQueue:
         async with self._task_repo() as repo:
             await repo.release_lease(name=name, owner_id=owner_id)
 
-    async def is_worker_online(self, *, name: str = "default") -> bool:
+    async def is_worker_online(self, *, name: str = "default", grace_seconds: float = 0.0) -> bool:
 
         async with self._task_repo() as repo:
-            return await repo.is_worker_online(name=name)
+            return await repo.is_worker_online(name=name, grace_seconds=grace_seconds)
 
     async def get_worker_lease(self, *, name: str = "default") -> dict[str, Any] | None:
 

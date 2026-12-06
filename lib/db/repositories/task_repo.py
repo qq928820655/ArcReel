@@ -7,6 +7,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable, Collection
+from datetime import UTC
 from typing import Any
 
 from sqlalchemy import ColumnElement, func, select, text, update
@@ -1285,13 +1286,30 @@ class TaskRepository(BaseRepository):
         )
         await self.session.commit()
 
-    async def is_worker_online(self, *, name: str = "default") -> bool:
+    async def is_worker_online(self, *, name: str = "default", grace_seconds: float = 0.0) -> bool:
+        """worker 是否在线。
+
+        ``grace_seconds`` 给续约留容差：事件循环在负载高峰可能被长时间回调饿死，导致 worker
+        的续约协程暂时得不到调度、``lease_until`` 过期，但进程其实还活着（下一轮就会续上）。
+        只按 ``lease_until`` 硬判定会把这种瞬时饥饿误报成 worker offline，前端入队直接失败。
+        放宽为「``lease_until`` 未过，或最后一次续约（``updated_at``）在 grace 窗口内」即在线，
+        让短于 grace 的卡顿不再触发误判；真死机时 ``updated_at`` 也会停止推进，超过 grace 后
+        仍判离线。
+        """
         now_epoch = time.time()
-        result = await self.session.execute(select(WorkerLease.lease_until).where(WorkerLease.name == name))
+        result = await self.session.execute(
+            select(WorkerLease.lease_until, WorkerLease.updated_at).where(WorkerLease.name == name)
+        )
         row = result.first()
         if not row:
             return False
-        return row[0] > now_epoch
+        lease_until, updated_at = row[0], row[1]
+        if lease_until > now_epoch:
+            return True
+        if grace_seconds <= 0 or updated_at is None:
+            return False
+        updated_epoch = updated_at.timestamp() if updated_at.tzinfo is not None else updated_at.replace(tzinfo=UTC).timestamp()
+        return now_epoch - updated_epoch <= grace_seconds
 
     async def get_worker_lease(self, *, name: str = "default") -> dict[str, Any] | None:
         result = await self.session.execute(select(WorkerLease).where(WorkerLease.name == name))

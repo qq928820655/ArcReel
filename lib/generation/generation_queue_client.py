@@ -87,7 +87,7 @@ def read_worker_offline_grace() -> float:
 
 async def is_worker_online(lease_name: str = "default") -> bool:
     queue = get_generation_queue()
-    return await queue.is_worker_online(name=lease_name)
+    return await queue.is_worker_online(name=lease_name, grace_seconds=read_worker_offline_grace())
 
 
 async def wait_for_task(
@@ -212,7 +212,7 @@ async def enqueue_task_only(
 ) -> dict[str, Any]:
     queue = queue or get_generation_queue()
 
-    if not await queue.is_worker_online(name=lease_name):
+    if not await queue.is_worker_online(name=lease_name, grace_seconds=read_worker_offline_grace()):
         raise WorkerOfflineError("queue worker is offline")
 
     # image_edit 跨四类资产 + storyboard 共用 task_type，resource_id 命名空间不互斥

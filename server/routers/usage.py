@@ -545,7 +545,12 @@ async def get_usage_summary(
         models=options.models,
     )
     try:
-        summary = build_summary(rows, tz=zone, since=since_utc, until=until_utc, filter_options=localized)
+        # 聚合是纯 CPU 计算，行数上万时要数秒；直接在这里跑会卡住事件循环线程，连带
+        # 拖慢所有并发请求、饿死 worker 的 lease 续约（表现为 queue worker offline）。
+        # 移到线程池，与其余读侧计算同口径。
+        summary = await asyncio.to_thread(
+            build_summary, rows, tz=zone, since=since_utc, until=until_utc, filter_options=localized
+        )
     except UsageWindowTooWideError as exc:
         raise UnprocessableError("usage_range_too_wide") from exc
     summary["attention"] = await asyncio.to_thread(_with_segment_refs, cast(list[dict[str, Any]], summary["attention"]))

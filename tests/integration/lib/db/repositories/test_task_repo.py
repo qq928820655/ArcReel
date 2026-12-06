@@ -475,6 +475,38 @@ class TestTaskRepository:
         await repo.release_lease(name="default", owner_id="a")
         assert not await repo.is_worker_online(name="default")
 
+    async def test_worker_online_tolerates_recent_lease_expiry_within_grace(self, db_session):
+        """事件循环短暂饿死会让 lease 过期但进程还活着：grace 窗口内仍判在线，超出才判离线。"""
+        from datetime import UTC, datetime, timedelta
+
+        from lib.db.models.task import WorkerLease
+
+        repo = TaskRepository(db_session)
+        now = datetime.now(UTC)
+        # lease 刚过期 5s，最后一次续约也才 5s 前（正常续约节奏内）——进程只是短暂卡顿。
+        db_session.add(
+            WorkerLease(
+                name="default",
+                owner_id="worker-x",
+                lease_until=now.timestamp() - 5,
+                updated_at=now - timedelta(seconds=5),
+            )
+        )
+        await db_session.commit()
+
+        # 无 grace 时按硬判定为离线；带 20s grace 时视为在线。
+        assert not await repo.is_worker_online(name="default")
+        assert await repo.is_worker_online(name="default", grace_seconds=20.0)
+
+        # 最后一次续约已过去 40s（远超 grace）——真死机，判离线。
+        await db_session.execute(
+            update(WorkerLease)
+            .where(WorkerLease.name == "default")
+            .values(updated_at=now - timedelta(seconds=40))
+        )
+        await db_session.commit()
+        assert not await repo.is_worker_online(name="default", grace_seconds=20.0)
+
     async def test_worker_lease_concurrent_first_acquire(self, file_db_factory):
         factory = file_db_factory
         start = asyncio.Event()
