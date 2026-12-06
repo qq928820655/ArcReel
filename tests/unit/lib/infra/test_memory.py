@@ -46,3 +46,47 @@ def test_release_memory_survives_trim_failure(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(memory, "_resolve_malloc_trim", lambda: _boom)
     assert memory.release_memory() is False
+
+
+def test_freeze_long_lived_moves_objects_to_permanent_generation() -> None:
+    """freeze 后全代 collect 不再扫描这些对象，返回冻结计数。"""
+    before = gc.get_freeze_count()
+    # 造一批长生命周期对象
+    keep = [{"i": i} for i in range(1000)]
+    count = memory.freeze_long_lived()
+    assert count >= before
+    # 冻结后这些对象仍在（可达），freeze 计数包含它们
+    assert gc.get_freeze_count() >= 1000
+    assert keep  # 保活，避免被优化
+
+
+def test_freeze_long_lived_without_gc_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
+    """旧实现没有 gc.freeze 时静默跳过，返回 0。"""
+    monkeypatch.delattr(gc, "freeze", raising=False)
+    assert memory.freeze_long_lived() == 0
+
+
+def test_freeze_long_lived_survives_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom() -> None:
+        raise RuntimeError("freeze failed")
+
+    monkeypatch.setattr(gc, "freeze", _boom)
+    assert memory.freeze_long_lived() == 0
+
+
+def test_tune_gc_thresholds_sets_widened_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """放宽分代阈值，让全代 GC 更稀疏。"""
+    seen: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(gc, "set_threshold", lambda *a: seen.append(a))
+    memory.tune_gc_thresholds()
+    assert seen == [(memory._GEN0_THRESHOLD, memory._GEN1_THRESHOLD, memory._GEN2_THRESHOLD)]
+    # 放宽方向：新生代阈值必须大于 CPython 默认 700/2000 量级
+    assert memory._GEN0_THRESHOLD > 2000
+
+
+def test_tune_gc_thresholds_survives_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _boom(*_a: int) -> None:
+        raise RuntimeError("no threshold")
+
+    monkeypatch.setattr(gc, "set_threshold", _boom)
+    memory.tune_gc_thresholds()  # 不应抛出

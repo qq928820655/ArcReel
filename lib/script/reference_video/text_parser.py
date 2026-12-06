@@ -328,6 +328,17 @@ def mention_names(text: str) -> list[str]:
     说话人位；本函数问「这份正文里写下了哪些引用名」，级联改名（:func:`rewrite_mentions`
     改的正是这一集合）与「这条资产/衍生被脚本引用了吗」的判定据此成立。
     """
+    return list(_mention_names_cached(text))
+
+
+@lru_cache(maxsize=4096)
+def _mention_names_cached(text: str) -> tuple[str, ...]:
+    """``mention_names`` 的纯函数主体，按整段正文缓存。
+
+    同一份正文在项目详情、工作流状态、引用目录等处被反复扫描；长项目每次请求要重扫近
+    三百多万字符的剧本正文，是详情接口读侧计算的主要耗时。结果只取决于文本本身，按文本
+    缓存即可跨请求复用。上限按「长项目全部正文段数」留足余量，超出走 LRU 淘汰。
+    """
     seen: set[str] = set()
     result: list[str] = []
     for line in text.splitlines():
@@ -336,7 +347,7 @@ def mention_names(text: str) -> list[str]:
             if name and name not in seen:
                 seen.add(name)
                 result.append(name)
-    return result
+    return tuple(result)
 
 
 def speech_speaker_references(text: str) -> list[str]:

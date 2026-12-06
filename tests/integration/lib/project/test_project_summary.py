@@ -31,6 +31,7 @@ from lib.artifacts.artifact_manifest import (
     reset_manifest_read_cache_for_tests,
 )
 from lib.artifacts.version_manager import VersionManager
+from lib.artifacts.artifact_planner import reset_version_metadata_cache_for_tests
 from lib.episode.episode_ledger import SOURCE_FINGERPRINTS_KEY, compute_source_fingerprints
 from lib.episode.episode_sources import discover_sources
 from lib.infra.content_digest import reset_file_digest_cache_for_tests
@@ -828,6 +829,9 @@ def test_verified_versions_parses_do_not_grow_with_the_episode_count(
         pm, project_path = _make_project(tmp_path / f"episodes-{count}", "narration")
         episodes_with_media(pm, project_path, count)
 
+        # 进程级版本历史缓存会跨请求复用解析结果；这里要观测的是单次请求内的解析次数，
+        # 先清空缓存，避免 episodes_with_media 预热缓存让本次统计恒为 0。
+        reset_version_metadata_cache_for_tests()
         versions_parses = count_versions_parses(monkeypatch)
         summary = WorkflowStateService(pm).get_project_summary("demo", currency="verified")
         monkeypatch.undo()

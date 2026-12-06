@@ -112,6 +112,25 @@ def test_dola_quota_not_deducted_is_not_exhaustion():
     assert classify_quota_exhaustion("dola 回复：视频生成失败，生成额度未扣除。") is False
 
 
+def test_dola_daily_video_limit_counts_as_exhaustion():
+    """Dola 号池把「所有账号已达每日视频上限，请明天再试」报成 429：日配额耗尽而非普通限流。
+
+    外层是 429，但措辞明说「每日视频上限」与「请明天再试」，等一会不会恢复，应当日剔除该源。
+    """
+    body = (
+        '{"detail": "账号限流：所有已开启调度的账号均已达到 Dola 每日视频上限，请明天再试"}'
+    )
+    assert classify_quota_exhaustion(_http_error(429, body)) is True
+
+
+def test_dola_daily_video_limit_is_not_rate_limited():
+    """日配额耗尽让位给额度维度，避免同一次失败被限流 streak 重复计数。"""
+    body = (
+        '{"detail": "账号限流：所有已开启调度的账号均已达到 Dola 每日视频上限，请明天再试"}'
+    )
+    assert classify_rate_limited(_http_error(429, body)) is False
+
+
 # ---------------------------------------------------------------------------
 # 排除项
 # ---------------------------------------------------------------------------
@@ -220,9 +239,12 @@ def test_daily_quota_is_not_rate_limited():
     assert classify_rate_limited(_http_error(429, "QuotaExhausted")) is False
 
 
-def test_account_rate_limit_with_daily_cap_is_rate_limited():
-    # 正文只带「限流」而无额度关键词：按限流处理，等一会或换源可继续。
-    assert classify_rate_limited(RuntimeError("账号限流，Dola 每日视频上限")) is True
+def test_account_rate_limit_with_daily_cap_is_exhaustion_not_rate_limited():
+    # 「账号限流」字样虽像限流，但正文「Dola 每日视频上限」是日配额耗尽：归额度维度，
+    # 不算限流，避免同一次失败推进两套 streak、也避免把它当作等一会就能恢复的普通限流。
+    msg = "账号限流：所有已开启调度的账号均已达到 Dola 每日视频上限，请明天再试"
+    assert classify_quota_exhaustion(RuntimeError(msg)) is True
+    assert classify_rate_limited(RuntimeError(msg)) is False
 
 
 def test_rate_limit_excludes_5xx():

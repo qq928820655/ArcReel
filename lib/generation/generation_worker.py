@@ -1024,9 +1024,11 @@ class GenerationWorker:
                 logger.debug("已处理的任务异常已在 _process_task 中记录")
         if finished_any:
             # 每个任务收尾后做一次内存卫生：连续渲染等重任务会在常驻进程累积循环引用
-            # 垃圾与空闲 arena，主动 GC + malloc_trim 把不用的内存及时归还 OS，避免 RSS
-            # 只升不降直到 OOM。放线程里跑，GC/trim 的停顿不阻塞事件循环。
-            await asyncio.to_thread(release_memory)
+            # 垃圾与空闲 arena，把不用的内存及时归还 OS，避免 RSS 只升不降直到 OOM。
+            # 这里只做 malloc_trim、不跑全代 gc：gc.collect() 是进程级 stop-the-world，
+            # 密集完成任务时会反复冻结事件循环（视频任务尤其明显），而 Python 自身分代
+            # 回收仍在正常回收垃圾；真正逼近 OOM 时的全代 gc 由 memory_guard 的高位兜底负责。
+            await asyncio.to_thread(release_memory, collect=False)
 
     async def _wait_inflight_completion(self) -> None:
         # shutdown：先等重启自愈的 dispatcher 派完最后一批 sub-task，再等所有 active task。

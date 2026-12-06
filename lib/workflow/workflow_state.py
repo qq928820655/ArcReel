@@ -559,6 +559,14 @@ def _project_signature(project_path: Path) -> tuple[tuple[str, int, int], ...]:
     parts: list[tuple[str, int, int]] = []
 
     def _add(relpath: str, full: str) -> None:
+        # 跳过下载中的临时文件（``.<hash>.task-output.mp4.part`` 等）：它们在下载期间大小与
+        # mtime 持续变化，纳入签名会让摘要缓存在视频生成全程反复失效，详情接口每次都退回
+        # 6-25s 的全量比对。下载完成后原子改名为正式名（不带点前缀），正式名仍被扫到，时效
+        # 判定不受影响。只认临时文件的具体命名，不能按「点开头」一刀切——``.arcreel_artifacts.json``
+        # 本身是点开头，却是产物时效的关键输入。
+        basename = os.path.basename(full)
+        if basename.endswith(".part") or ".task-output" in basename:
+            return
         try:
             stat = os.lstat(full)
         except OSError:

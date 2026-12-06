@@ -454,3 +454,12 @@ def test_render_mentions_matches_across_unicode_forms():
 def test_render_mentions_without_mentions_returns_the_exact_text():
     nfd_text = unicodedata.normalize("NFD", "Hiếu 抬头看向窗外")
     assert render_mentions(nfd_text, lambda name: "图1") is nfd_text
+
+
+def test_mention_names_cache_returns_independent_copies():
+    """``mention_names`` 结果按正文缓存，但对外返回可变副本：调用方改返回值不能污染缓存。"""
+    text = "@张三 看向 @酒馆"
+    first = mention_names(text)
+    first.append("@污染")
+    second = mention_names(text)
+    assert second == ["张三", "酒馆"]

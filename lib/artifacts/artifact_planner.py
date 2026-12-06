@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -241,12 +244,110 @@ class SharedVersionMetadata:
         self._raw: bytes | None = None
         self._parsed: Mapping[str, Any] | None = None
 
+    def raw(self, load: Callable[[], bytes]) -> bytes:
+        """一次比对/对账内共享版本历史字节：首个 planner 真正读取，其余复用同一份。
+
+        ``versions/versions.json`` 是可达十几 MB 的大文件，按集切出的 planner 数量与集数同阶；
+        若每个 planner 各读一次，一次详情请求就要重复读上百次。同一请求内该文件不会被替换，
+        共享一份字节不会看到陈旧内容。传入的 ``load`` 只在首次调用时执行，后续 planner 直接拿
+        缓存字节，再各自登记进自己的 ``dependencies``（字节相同，跨 planner 合并不会冲突）。
+        """
+        if self._raw is None:
+            self._raw = load()
+        return self._raw
+
     def parse(self, raw: bytes, decode: Callable[[bytes], Mapping[str, Any]]) -> Mapping[str, Any]:
-        if self._parsed is not None and self._raw == raw:
+        if self._parsed is not None and (self._raw is raw or self._raw == raw):
             return self._parsed
         parsed = decode(raw)
         self._raw, self._parsed = raw, parsed
         return parsed
+
+    def adopt(self, raw: bytes, parsed: Mapping[str, Any]) -> None:
+        """直接采用进程级缓存里的 ``(raw, parsed)``，跳过本实例内的读取与解析。
+
+        调用方已从 :class:`_VersionMetadataCache` 按文件身份命中同一份内容，这里只是把本
+        实例的共享槽对齐到它，供后续同一 resolver 内的其它 planner 复用。
+        """
+        self._raw, self._parsed = raw, parsed
+
+
+class _VersionFileIdentity:
+    """``versions/versions.json`` 的进程内缓存身份：设备、inode、大小、mtime、ctime。
+
+    文件被替换（inode/ctime 变）、被改写（size/mtime 变）时身份随之不同，缓存据此失效，
+    不会把旧解析当作新内容返回。``st_ino`` 为 0（部分平台无 inode）时不缓存。
+    """
+
+    __slots__ = ("device", "inode", "size", "modified_ns", "changed_ns")
+
+    def __init__(self, file_stat: os.stat_result) -> None:
+        self.device = file_stat.st_dev
+        self.inode = file_stat.st_ino
+        self.size = file_stat.st_size
+        self.modified_ns = file_stat.st_mtime_ns
+        self.changed_ns = file_stat.st_ctime_ns if os.name == "posix" else 0
+
+    @classmethod
+    def of(cls, file_stat: os.stat_result | None) -> "_VersionFileIdentity | None":
+        if file_stat is None or not file_stat.st_ino:
+            return None
+        return cls(file_stat)
+
+    def key(self) -> tuple[int, int, int, int, int]:
+        return (self.device, self.inode, self.size, self.modified_ns, self.changed_ns)
+
+
+class _VersionMetadataCache:
+    """进程级缓存 ``versions/versions.json`` 的原始字节与解析结果。
+
+    ``versions/versions.json`` 在真实项目里可达十几 MB，是详情 / 状态 / 资产图三类读接口每次
+    新建 resolver 时的固定重解析成本（单次数百毫秒到数秒）。同一文件内容在多次请求间不变时，
+    按文件身份复用解析结果，避免反复 ``json.loads`` 十几 MB；文件一旦变化身份不同即重解析。
+    只存 ``(raw, parsed)``，几十 MB 上限内按 LRU 控制，不缓存 planner 或 basis。
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._slots: OrderedDict[tuple[str, tuple[int, int, int, int, int]], tuple[bytes, Mapping[str, Any]]] = (
+            OrderedDict()
+        )
+        self._lock = threading.Lock()
+
+    def get(self, project_key: str, identity: tuple[int, int, int, int, int]) -> tuple[bytes, Mapping[str, Any]] | None:
+        with self._lock:
+            slot = self._slots.get((project_key, identity))
+            if slot is not None:
+                self._slots.move_to_end((project_key, identity))
+            return slot
+
+    def put(
+        self,
+        project_key: str,
+        identity: tuple[int, int, int, int, int],
+        raw: bytes,
+        parsed: Mapping[str, Any],
+    ) -> None:
+        with self._lock:
+            key = (project_key, identity)
+            self._slots[key] = (raw, parsed)
+            self._slots.move_to_end(key)
+            while len(self._slots) > self._limit:
+                self._slots.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._slots.clear()
+
+
+#: 进程级版本历史解析缓存：按项目 + 文件身份，LRU 保留最近若干个版本。
+_VERSION_METADATA_CACHE = _VersionMetadataCache(limit=8)
+
+
+def reset_version_metadata_cache_for_tests() -> None:
+    """测试用：清空进程级版本历史缓存，避免用例间互相污染。"""
+
+    _VERSION_METADATA_CACHE.clear()
 
 
 def _same_present_file(first: Path, second: Path) -> bool:
@@ -1888,8 +1989,30 @@ class TargetStatePlanner:
         if not observation.present:
             self._versions = {}
             return self._versions
+        # 每次按当前文件身份查进程级缓存：文件未变则复用已解析的版本历史（省掉重复读取与
+        # json.loads 十几 MB），文件被改写/替换则身份不同、命中失败，走完整读取与解析。
+        # 身份只做「是否值得信任缓存」的初筛，命中后仍校验字节相同才复用，避免同尺寸改写
+        # （size/mtime 秒级精度不足以区分）拿到陈旧内容。
+        identity = _VersionFileIdentity.of(observation.file_stat)
+        project_key = str(self.project_dir)
+        if identity is not None:
+            cached = _VERSION_METADATA_CACHE.get(project_key, identity.key())
+            if cached is not None:
+                cached_raw, cached_parsed = cached
+                if self._pending_source(relative) == relative:
+                    try:
+                        current_raw = self.project_dir.joinpath(*Path(observation.artifact_path).parts).read_bytes()
+                    except OSError:
+                        current_raw = None
+                    if current_raw == cached_raw:
+                        self.dependencies[self._canonical_path(relative, observation.artifact_path)] = cached_raw
+                        self._shared_versions.adopt(cached_raw, cached_parsed)
+                        self._versions = cached_parsed
+                        return self._versions
         raw = self._read_dependency(relative, "version metadata")
         self._versions = self._shared_versions.parse(raw, self._parse_versions)
+        if identity is not None:
+            _VERSION_METADATA_CACHE.put(project_key, identity.key(), raw, self._versions)
         return self._versions
 
     @classmethod

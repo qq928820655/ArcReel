@@ -13,10 +13,22 @@ import pytest
 
 from lib.artifacts.artifact_currency import ArtifactComparisonCache, ArtifactCurrencyResolver
 from lib.artifacts.artifact_manifest import ArtifactKey, ArtifactManifestError, ArtifactStatus
+from lib.artifacts.artifact_planner import reset_version_metadata_cache_for_tests
 from lib.project.resource_paths import resource_relative_path
 from tests.integration.lib.episode_media_support import episodes_with_media
 from tests.integration.lib.manifest_parse_support import count_versions_parses
 from tests.integration.lib.workflow.test_workflow_state import _make_project
+
+
+@pytest.fixture(autouse=True)
+def _isolate_version_cache() -> None:
+    """每个用例从空的进程级版本历史缓存开始。
+
+    生产里该缓存跨请求复用解析结果；这里的用例观测的是单次 resolver 内的解析次数与
+    「改文件后读到新内容」，需要一个干净起点，否则前序用例预热的缓存会让统计恒为 0。
+    """
+
+    reset_version_metadata_cache_for_tests()
 
 
 def _compare_video(resolver: ArtifactCurrencyResolver, episode: int) -> ArtifactStatus:
@@ -45,6 +57,7 @@ def test_unchanged_versions_are_parsed_once_across_episodes(
     two_episode_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     versions_parses = count_versions_parses(monkeypatch)
+    reset_version_metadata_cache_for_tests()
     resolver = ArtifactCurrencyResolver(two_episode_project)
 
     assert [_compare_video(resolver, episode) for episode in (1, 2)] == [ArtifactStatus.CURRENT] * 2
