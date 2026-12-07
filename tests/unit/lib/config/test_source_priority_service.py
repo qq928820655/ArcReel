@@ -364,6 +364,52 @@ async def test_non_network_non_quota_failure_ignored(db_session: AsyncSession, p
     assert await _state3(db_session) == (0, 0, 0)
 
 
+async def test_availability_change_callback_fires_after_db_write(db_session: AsyncSession, project_with_priority):
+    """可用态写库后要回调通知内存池视图：分配路径只读内存、不查库，不刷新会继续分配给已判不可用的源。"""
+    from lib.config.source_pool import QUOTA_STREAK_THRESHOLD
+
+    captured: list[tuple[str, object]] = []
+    factory = async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    service = SourcePriorityService(
+        factory, on_availability_changed=lambda pid, avail: captured.append((pid, avail))
+    )
+    exc = _http_error(402)  # 整源额度耗尽
+    for _ in range(QUOTA_STREAK_THRESHOLD):
+        await service(_task(), succeeded=False, exc=exc, provider_id="ark")
+
+    assert captured, "写库后应触发可用态回调"
+    last_pid, last_avail = captured[-1]
+    assert last_pid == "ark"
+    assert last_avail.quota_streak == QUOTA_STREAK_THRESHOLD
+
+
+async def test_availability_change_callback_not_fired_for_pool_virtual_id(
+    db_session: AsyncSession, project_with_priority
+):
+    """池虚拟 id 不是真实账户，不写可用态也不回调。"""
+    captured: list[tuple[str, object]] = []
+    factory = async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    service = SourcePriorityService(
+        factory, on_availability_changed=lambda pid, avail: captured.append((pid, avail))
+    )
+    await service(_task(), succeeded=False, exc=_http_error(402), provider_id="pool-1")
+    assert captured == []
+
+
+async def test_availability_change_callback_failure_does_not_break_outcome(
+    db_session: AsyncSession, project_with_priority
+):
+    """内存刷新回调失败不影响已落库的可用态，也不让任务终态观察者抛错。"""
+
+    def _boom(pid: str, avail: object) -> None:
+        raise RuntimeError("worker gone")
+
+    factory = async_sessionmaker(bind=db_session.bind, class_=AsyncSession, expire_on_commit=False)
+    service = SourcePriorityService(factory, on_availability_changed=_boom)
+    # 不应抛出
+    await service(_task(), succeeded=False, exc=_http_error(402), provider_id="ark")
+
+
 async def test_switching_source_invokes_switch_callback(db_session: AsyncSession, project_with_priority):
     """切源时调用注入的切源回调，交给装配层清空排队任务的 provider 记录。"""
     calls: list[tuple[str, str | None]] = []

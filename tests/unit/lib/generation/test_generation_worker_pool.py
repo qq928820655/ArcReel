@@ -323,3 +323,64 @@ async def test_warn_empty_pool_distinguishes_empty_table_from_missing_pool(caplo
     partial_worker._warn_empty_pool({"task_id": "t2"}, 1)
     assert any("不在已装载的池表中" in r.message for r in caplog.records)
     assert not any("池表为空" in r.message for r in caplog.records)
+
+
+def test_update_member_availability_refreshes_pool_memory() -> None:
+    """可用态写库后刷新内存池视图：不刷新的话，DB 已判不可用的成员仍会被继续分配。"""
+    members = (PoolMember(position=0, provider_id="custom-7", model_id="m"),)
+    worker = _pool_worker(_PoolQueue([]), PoolTable(_members={1: members}, _availability={}), {"custom-7": 3})
+
+    worker.update_member_availability(
+        "custom-7", MemberAvailability(quota_streak=QUOTA_STREAK_THRESHOLD)
+    )
+
+    assert worker._pools.availability()["custom-7"].quota_streak == QUOTA_STREAK_THRESHOLD
+
+
+def test_update_member_availability_keeps_other_members() -> None:
+    members = (
+        PoolMember(position=0, provider_id="custom-7", model_id="m"),
+        PoolMember(position=1, provider_id="custom-10", model_id="m"),
+    )
+    worker = _pool_worker(
+        _PoolQueue([]),
+        PoolTable(_members={1: members}, _availability={"custom-10": MemberAvailability(quota_streak=1)}),
+        {"custom-7": 3, "custom-10": 3},
+    )
+
+    worker.update_member_availability("custom-7", MemberAvailability(duration_limit_seconds=5))
+
+    avail = worker._pools.availability()
+    assert avail["custom-7"].duration_limit_seconds == 5
+    assert avail["custom-10"].quota_streak == 1  # 其它成员不动
+
+
+def test_update_member_availability_skips_pool_virtual_id() -> None:
+    worker = _pool_worker(_PoolQueue([]), PoolTable(_members={}, _availability={}), {})
+    worker.update_member_availability("pool-1", MemberAvailability(quota_streak=2))
+    assert "pool-1" not in worker._pools.availability()
+
+
+def test_updated_availability_makes_member_skipped_in_pick() -> None:
+    """刷新内存后，已判不可用的成员在展开时被跳过，任务改分给可用成员。"""
+    import asyncio
+
+    members = (
+        PoolMember(position=0, provider_id="custom-7", model_id="m"),
+        PoolMember(position=1, provider_id="custom-10", model_id="m"),
+    )
+    worker = _pool_worker(
+        _PoolQueue([]),
+        PoolTable(_members={1: members}, _availability={}),
+        {"custom-7": 3, "custom-10": 3},
+    )
+    # 起初 custom-7 可用、位置靠前 → 会选它
+    assert worker._pools.availability() == {}
+
+    # 刷新后 custom-7 当天不可用
+    worker.update_member_availability("custom-7", MemberAvailability(quota_streak=QUOTA_STREAK_THRESHOLD))
+
+    task = {"task_id": "t1", "media_type": "video", "provider_id": "pool-1", "payload": {}}
+    expanded = asyncio.run(worker._expand_pool_task(task, "video"))
+    assert expanded is not None
+    assert expanded["provider_id"] == "custom-10"

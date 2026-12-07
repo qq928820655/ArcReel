@@ -953,11 +953,26 @@ def create_generation_worker() -> GenerationWorker:
                 project_name or "<all>",
             )
 
-    return GenerationWorker(
+    # worker 与监听器互相引用（监听器要把可用态写回 worker 内存池视图，worker 又要拿监听器当
+    # 终态回调）：先用可变容器占位建监听器，worker 建好后再回填。回调在任务终态才触发，那时
+    # holder 已就绪。
+    worker_holder: list[GenerationWorker] = []
+
+    def _on_availability_changed(provider_id: str, availability: Any) -> None:
+        if worker_holder:
+            worker_holder[0].update_member_availability(provider_id, availability)
+
+    worker = GenerationWorker(
         executor=execute_generation_task,
         resume_executor=execute_resume_video_task,
-        outcome_listener=SourcePriorityService(async_session_factory, on_source_switched=_clear_queued_after_switch),
+        outcome_listener=SourcePriorityService(
+            async_session_factory,
+            on_source_switched=_clear_queued_after_switch,
+            on_availability_changed=_on_availability_changed,
+        ),
     )
+    worker_holder.append(worker)
+    return worker
 
 
 def start_catalog_sync(

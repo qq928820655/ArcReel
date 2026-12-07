@@ -657,6 +657,20 @@ class GenerationWorker:
         )
         logger.info("已更新汇总源表: pools=%d", len(members))
 
+    def update_member_availability(self, provider_id: str, availability: MemberAvailability) -> None:
+        """把某供应商的最新可用态写进内存池视图（视频）。
+
+        分配路径 ``pick_member`` 只读 ``PoolTable._availability`` 这份内存快照、不查库，而任务终态
+        写可用态只落 DB（``_record_provider_availability``）。缺这一步，DB 里某成员已因额度/限流
+        判为当天不可用，内存仍是「可用」，分配路径会继续把任务分给它、反复撞同一堵墙。故终态写库
+        后由 ``SourcePriorityService`` 回调这里，把新值同步进内存，下一次分配立即生效。
+
+        整体替换该 ``provider_id`` 的条目（不可变 dataclass），其余成员不动；非视频池无此维度。
+        """
+        if is_source_pool_provider(provider_id):
+            return
+        self._pools._availability = {**self._pools._availability, provider_id: availability}
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------

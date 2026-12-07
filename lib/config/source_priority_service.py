@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from lib.config.source_pool import MemberAvailability
 from lib.config.source_priority import (
     MediaType,
     SourcePriorityStore,
@@ -39,6 +40,11 @@ WIRED_MEDIA_TYPES: frozenset[str] = frozenset({"video"})
 #: 由 server 装配处注入（清空排队任务的 provider 记录需要 ``TaskRepository``，而它会把
 #: ``lib.custom_provider`` 拉进 ``lib.config`` 的依赖图，违反分层契约）。回调失败只记日志。
 SourceSwitchedCallback = Callable[[MediaType, str | None], Awaitable[None]]
+
+#: 可用态写库后的回调：``(provider_id, MemberAvailability)``。分配路径只读 worker 内存里的池视图、
+#: 不查库，写库不刷新内存的话，已判为当天不可用的成员仍会被继续分配。由 server 装配处接到
+#: worker 的 ``update_member_availability``；回调失败只记日志，不影响已落库的可用态。
+AvailabilityChangedCallback = Callable[[str, "MemberAvailability"], None]
 
 #: 任务类型 → 媒体类型。视频两条路线同属 video lane；tts 归 audio（不参与）。
 _TASK_MEDIA_TYPE: dict[str, MediaType] = {
@@ -111,9 +117,11 @@ class SourcePriorityService:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         on_source_switched: SourceSwitchedCallback | None = None,
+        on_availability_changed: AvailabilityChangedCallback | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._on_source_switched = on_source_switched
+        self._on_availability_changed = on_availability_changed
 
     async def __call__(
         self,
@@ -210,6 +218,23 @@ class SourcePriorityService:
                 last_reset_on=row.last_reset_on if row is not None else None,
             )
             await session.commit()
+        # 落库成功后把新值同步进 worker 内存池视图：分配路径只读内存、不查库，缺这一步，DB 里已判
+        # 不可用的成员仍会被继续分配。放 commit 之后——只有真正落库的变更才刷新内存。
+        if self._on_availability_changed is not None:
+            try:
+                self._on_availability_changed(
+                    outcome.provider_id,
+                    MemberAvailability(
+                        quota_streak=new_quota,
+                        network_streak=new_network,
+                        rate_limit_streak=new_rate,
+                        duration_limit_seconds=new_duration,
+                    ),
+                )
+            except Exception:
+                logger.warning(
+                    "可用态写库后刷新 worker 内存失败 provider=%s", outcome.provider_id, exc_info=True
+                )
 
     async def _apply(self, outcome: TaskOutcome) -> None:
         project = await _load_project(outcome.project_name)
