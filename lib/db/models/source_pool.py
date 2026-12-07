@@ -75,6 +75,10 @@ class ProviderAvailabilityState(Base):
     quota_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     network_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     rate_limit_streak: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # 分时长额度耗尽：该源当天还能生成的最大视频时长（秒）。``None`` 表示无此限制（整源可用或整源
+    # 耗尽）。号池型源会按时长分档扣额度——「5s 可、10s 明日再试」时这里记 5，分配时 >5s 的任务
+    # 跳过它、≤5s 的仍可用。成功一次或整源额度耗尽（此时整源已被 quota_streak 剔除）都清空本列。
+    duration_limit_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     last_reset_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

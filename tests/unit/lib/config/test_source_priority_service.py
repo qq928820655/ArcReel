@@ -76,6 +76,27 @@ def test_task_outcome_falls_back_to_task_type_for_media():
     assert outcome.media_type == "video"
 
 
+def test_task_outcome_records_duration_limit_on_duration_failure():
+    """分时长额度耗尽：记下可用上限秒数，供分配侧跳过更长的任务。"""
+    exc = _http_error(429, "5s 视频可生成，10s 视频额度不足，请明日再试")
+    outcome = task_outcome(_task(), succeeded=False, exc=exc, provider_id="ark")
+    assert outcome is not None
+    assert outcome.duration_limit_seconds == 5
+
+
+def test_task_outcome_no_duration_limit_on_success():
+    exc = _http_error(429, "5s 视频可生成，10s 视频额度不足，请明日再试")
+    outcome = task_outcome(_task(), succeeded=True, exc=exc, provider_id="ark")
+    assert outcome is not None
+    assert outcome.duration_limit_seconds is None
+
+
+def test_task_outcome_no_duration_limit_for_generic_failure():
+    outcome = task_outcome(_task(), succeeded=False, exc=_http_error(400, "bad prompt"), provider_id="ark")
+    assert outcome is not None
+    assert outcome.duration_limit_seconds is None
+
+
 # ---------------------------------------------------------------------------
 # 推进
 # ---------------------------------------------------------------------------

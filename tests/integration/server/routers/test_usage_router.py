@@ -306,6 +306,57 @@ class TestUsageRecordsList:
         assert records_client.get(f"/api/v1/usage/records?cursor={cursor}").status_code == 422
 
 
+class TestUsageRecordFailureRendering:
+    """任务侧写入的结构化失败原文（``[code]``）在记录接口里渲染成请求语言的友好文案。
+
+    回归：重启丢任务的 ``[restart_lost_no_job_id]`` 曾原样显示为机器码，用户看到「失败但无原因」。
+    """
+
+    @pytest.fixture
+    async def failed_client(self, db_factory, usage_app):
+        async with db_factory() as session:
+            session.add_all(
+                [
+                    make_call(
+                        segment_id="lost",
+                        status=CallStatus.FAILED,
+                        error_code="restart_lost_no_job_id",
+                        error_message="[restart_lost_no_job_id]",
+                        started_at=BASE_TIME,
+                    ),
+                    make_call(
+                        segment_id="plain",
+                        status=CallStatus.FAILED,
+                        error_message="429 too many requests",
+                        started_at=BASE_TIME + timedelta(minutes=1),
+                    ),
+                ]
+            )
+            await session.commit()
+        return TestClient(usage_app(db_factory))
+
+    def test_structured_code_renders_localized_reason(self, failed_client):
+        item = failed_client.get("/api/v1/usage/records?segment_id=lost").json()["items"][0]
+
+        # 机器码保留，原文换成可读文案
+        assert item["error_code"] == "restart_lost_no_job_id"
+        assert item["error_message"] != "[restart_lost_no_job_id]"
+        assert "视频任务" in item["error_message"]
+
+    def test_detail_renders_localized_reason(self, failed_client):
+        record_id = failed_client.get("/api/v1/usage/records?segment_id=lost").json()["items"][0]["id"]
+
+        body = failed_client.get(f"/api/v1/usage/records/{record_id}").json()
+
+        assert body["error_code"] == "restart_lost_no_job_id"
+        assert "视频任务" in body["error_message"]
+
+    def test_plain_message_passes_through_unchanged(self, failed_client):
+        item = failed_client.get("/api/v1/usage/records?segment_id=plain").json()["items"][0]
+
+        assert item["error_message"] == "429 too many requests"
+
+
 class TestUsageRecordEpisodeItemRefs:
     """条目 ID 里的集 ID 不给创作者看：记录附上所属集的标题、播出位置与集内 ID。"""
 

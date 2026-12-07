@@ -63,11 +63,28 @@ class PoolMember:
 
 @dataclass(frozen=True)
 class MemberAvailability:
-    """成员当天的可用态。``unavailable`` 由阈值判定（见 :func:`is_member_unavailable`）。"""
+    """成员当天的可用态。``unavailable`` 由阈值判定（见 :func:`is_member_unavailable`）。
+
+    ``duration_limit_seconds`` 是分时长额度上限：非 ``None`` 时该成员只能生成 ≤ 该秒数的视频，
+    更长的任务要跳过它（见 :func:`is_member_duration_limited`）。
+    """
 
     quota_streak: int = 0
     network_streak: int = 0
     rate_limit_streak: int = 0
+    duration_limit_seconds: int | None = None
+
+
+def is_member_duration_limited(availability: "MemberAvailability", request_seconds: int | None) -> bool:
+    """该成员是否因分时长额度不能承接这一时长的任务。
+
+    ``request_seconds`` 为 ``None``（非视频或时长未知）时不按时长过滤；成员有上限且任务时长
+    超过上限时返回 ``True``——这正是「5s 可、10s 明日再试」的源不该接 10s 任务、但仍能接 5s。
+    """
+    limit = availability.duration_limit_seconds
+    if limit is None or request_seconds is None:
+        return False
+    return request_seconds > limit
 
 
 def advance_member_state(
@@ -133,13 +150,16 @@ def pick_member(
     capacity: dict[str, int],
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
     rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
+    request_seconds: int | None = None,
 ) -> PoolMember | None:
-    """在成员里选一个可分配者：剔除当天不可用与占用已满的，取占用最少者；平局取 position 小者。
+    """在成员里选一个可分配者：剔除当天不可用、分时长受限与占用已满的，取占用最少者；平局取 position 小者。
 
     ``occupied`` 以 ``provider_id`` 为键记录当前在跑数（同一 provider 可被多个池共享，占用是全局的）；
-    ``capacity`` 同样按 ``provider_id`` 给出并发上限。纯内存计算，不做任何 I/O。
+    ``capacity`` 同样按 ``provider_id`` 给出并发上限。``request_seconds`` 是待分配视频任务的时长，
+    分时长额度耗尽的成员（``duration_limit_seconds`` 小于它）会被跳过——短任务仍能用该成员，长任务不能。
+    纯内存计算，不做任何 I/O。
 
-    返回 ``None`` 表示此刻没有可分配的成员（全满或全不可用），调用方据此让任务保持 queued。
+    返回 ``None`` 表示此刻没有可分配的成员（全满或全不可用/全时长受限），调用方据此让任务保持 queued。
     """
     best: PoolMember | None = None
     best_load = -1
@@ -152,6 +172,9 @@ def pick_member(
             network_threshold=network_threshold,
             rate_limit_threshold=rate_limit_threshold,
         ):
+            continue
+        if state is not None and is_member_duration_limited(state, request_seconds):
+            # 该成员分时长额度耗尽：只能出更短的视频，长任务跳过它。
             continue
         cap = capacity.get(member.provider_id, 0)
         if cap <= 0:
@@ -173,8 +196,9 @@ def has_any_available_member(
     capacity: dict[str, int],
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
     rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
+    request_seconds: int | None = None,
 ) -> bool:
-    """池里是否还有「当天可用且供应商支持视频」的成员——不看占用，只看是否全被额度/网络/限流/下线排除。
+    """池里是否还有「当天可用、时长够用且供应商支持视频」的成员——不看占用，只看是否全被额度/网络/限流/时长/下线排除。
 
     worker 用它区分两种「现在分配不出来」：还有可用成员只是都占满了（应等容量、保持 queued），
     还是全部成员当天都不可用（继续等没有意义）。纯内存。
@@ -188,6 +212,8 @@ def has_any_available_member(
             network_threshold=network_threshold,
             rate_limit_threshold=rate_limit_threshold,
         ):
+            continue
+        if state is not None and is_member_duration_limited(state, request_seconds):
             continue
         if capacity.get(member.provider_id, 0) > 0:
             return True

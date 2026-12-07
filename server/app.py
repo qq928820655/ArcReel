@@ -591,7 +591,9 @@ async def lifespan(app: FastAPI):
         stop_source_priority_reset,
     )
 
-    source_priority_reset = start_source_priority_reset(async_session_factory)
+    # 重置后刷新 worker 内存里的汇总源可用态：零点只改 DB，不刷新内存的话，被昨天判死的成员
+    # 今天仍不会被分配，池子看起来「过了零点还是没恢复」。
+    source_priority_reset = start_source_priority_reset(async_session_factory, after_reset=worker.reload_limits)
     # 供应商素材库入库任务：启动时恢复中断的提交，之后推进中转上传、状态查询与中转副本清理；随应用关停取消
     # 内存回收兜底：重读接口被高频轮询时 RSS 会随 glibc 空闲堆棘轮上涨，定期 trim 归还 OS。
     from server.services.system.memory_guard import start_memory_guard, stop_memory_guard
@@ -604,6 +606,13 @@ async def lifespan(app: FastAPI):
     )
     try:
         async with remote_mcp_host.run():
+            # 启动已稳定：此刻堆里全是长生命周期对象（模块、配置、供应商注册表、项目元数据）。
+            # 先放宽分代阈值让全代 GC 稀疏，再把现有对象冻结进永久代——此后全代 collect 只
+            # 扫描运行期新增的临时对象，避免大堆上 stop-the-world 冻结事件循环（实测可达秒级）。
+            from lib.infra.memory import freeze_long_lived, tune_gc_thresholds
+
+            tune_gc_thresholds()
+            await asyncio.to_thread(freeze_long_lived)
             yield
     finally:
         await material_maintenance.stop()

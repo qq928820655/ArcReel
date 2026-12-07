@@ -32,6 +32,7 @@ from lib.db.models.task import Task
 from lib.db.repositories.base import BaseRepository, rowcount
 from lib.db.repositories.custom_provider_repo import CustomProviderRepository
 from lib.db.repositories.display_names import provider_display_names
+from lib.generation.task_failure import parse_failure
 from lib.generation.task_terminal_events import TERMINAL_TASK_STATUSES
 from lib.i18n import DEFAULT_LOCALE
 
@@ -172,26 +173,39 @@ class InterruptedCallSettlement:
     status: CallStatus
 
 
-def _interrupted_target(task_id: str | None, task_statuses: dict[str, str]) -> tuple[CallStatus, str | None] | None:
+def _interrupted_target(
+    task_id: str | None,
+    task_statuses: dict[str, str],
+    task_errors: dict[str, str | None] | None = None,
+) -> tuple[CallStatus, str | None, str | None] | None:
     """判定一行 pending 调用该翻成什么终态；任务仍存活时返回 ``None``（不动这一行）。
+
+    返回 ``(状态, error_code, error_message)``：``error_code`` 供读侧按语言渲染，``error_message``
+    是任务落库的结构化原文，两者一起写才让使用记录显示得出失败原因。
 
     - 无 ``task_id``：这次调用不归属任何任务（端点试跑、文本调用等），进程重启后没有任何
       在跑的东西能结算它 —— 翻 failed 并写 ``interrupted``，读侧据此渲染「被中断」。
     - ``task_id`` 查不到任务行：任务已被清理，调用同样无人接续，与上一条同处理。
     - 任务已终态：按任务的结局翻（cancelled → cancelled，succeeded / failed → failed）。
       成功任务也翻 failed —— 调用没走完结算就是没记成账，把它记成 success 会凭空补一笔费用。
+      任务 failed 时带上它自己的失败码与原文（如重启丢任务 ``restart_lost_no_job_id``），
+      否则使用记录会显示「失败但无原因」。
     - 任务未终态（queued / running）：还活着，它自己的结算路径会收尾。
     """
     if not task_id:
-        return CallStatus.FAILED, CallErrorCode.INTERRUPTED
+        return CallStatus.FAILED, CallErrorCode.INTERRUPTED, None
     status = task_statuses.get(task_id)
     if status is None:
-        return CallStatus.FAILED, CallErrorCode.INTERRUPTED
+        return CallStatus.FAILED, CallErrorCode.INTERRUPTED, None
     if status not in TERMINAL_TASK_STATUSES:
         return None
     if status == "cancelled":
-        return CallStatus.CANCELLED, None
-    return CallStatus.FAILED, None
+        return CallStatus.CANCELLED, None, None
+    # 任务已失败：沿用任务的失败码与原文，别让收口把原因抹成空。
+    raw_error = (task_errors or {}).get(task_id)
+    parsed = parse_failure(raw_error)
+    error_code = parsed[0] if parsed is not None else None
+    return CallStatus.FAILED, error_code, raw_error
 
 
 class UsageRepository(BaseRepository):
@@ -472,9 +486,14 @@ class UsageRepository(BaseRepository):
 
         task_ids = {row.task_id for row in pending_rows if row.task_id}
         task_statuses: dict[str, str] = {}
+        task_errors: dict[str, str | None] = {}
         if task_ids:
-            rows = await self.session.execute(select(Task.task_id, Task.status).where(Task.task_id.in_(task_ids)))
-            task_statuses = {task_id: status for task_id, status in rows.all()}  # noqa: C416 -- Row 元组不是二元序列，dict() 无法直接消费
+            rows = await self.session.execute(
+                select(Task.task_id, Task.status, Task.error_message).where(Task.task_id.in_(task_ids))
+            )
+            for task_id, status, error_message in rows.all():
+                task_statuses[task_id] = status
+                task_errors[task_id] = error_message
 
         settled: list[InterruptedCallSettlement] = []
         for row in pending_rows:
@@ -482,10 +501,10 @@ class UsageRepository(BaseRepository):
                 taskless_started_before is None or as_utc(row.started_at) >= taskless_started_before
             ):
                 continue
-            target = _interrupted_target(row.task_id, task_statuses)
+            target = _interrupted_target(row.task_id, task_statuses, task_errors)
             if target is None:
                 continue
-            status, error_code = target
+            status, error_code, error_message = target
             settlement = SettlementInput(cost_amount=0.0)
             effective = await self._settle(
                 row=row,
@@ -506,6 +525,9 @@ class UsageRepository(BaseRepository):
                 # 已分类必有参数对象（读侧不变量：有码 ⇒ params 是对象），中断没有参数可带。
                 values["error_code"] = error_code
                 values["error_params"] = {}
+            if error_message is not None:
+                # 任务自身失败的结构化原文，读侧渲染失败原因要用；无任务/查不到任务时为空。
+                values["error_message"] = error_message
             result = await self.session.execute(
                 update(ApiCall).where(ApiCall.id == row.id, ApiCall.status == CallStatus.PENDING).values(**values)
             )

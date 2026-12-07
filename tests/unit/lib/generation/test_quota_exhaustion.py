@@ -317,3 +317,53 @@ def test_unreachable_has_no_cycle_problem():
     first.__cause__ = second
     second.__cause__ = first
     assert classify_network_unreachable(first) is False
+
+
+# ---------------------------------------------------------------------------
+# 分时长额度（duration limit）
+# ---------------------------------------------------------------------------
+
+
+def test_duration_limit_parses_available_seconds():
+    """「5s 可生成、10s 明日再试」→ 可用上限取最小的 5 秒。"""
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    body = "5s 视频可生成，10s 视频额度不足，请明日再试"
+    assert classify_duration_limited(body) == 5
+
+
+def test_duration_limit_uses_min_of_listed_tiers():
+    """文案同时列多个可用短档 → 上限取最小可用档，保守跳过更长档。"""
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    assert classify_duration_limited("4 秒和 8 秒今日仍可，10 秒请明天再试") == 4
+
+
+def test_duration_limit_requires_signal_word():
+    """只提到秒数、没有「明日再试」类受限信号，不算分时长受限（避免误判普通超时）。"""
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    assert classify_duration_limited("生成超时：10 秒未返回结果") is None
+
+
+def test_duration_limit_requires_seconds():
+    """命中受限信号但抓不到秒数 → 无法确定上限，返回 None 交回额度判定。"""
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    assert classify_duration_limited("该时长今日额度不足，请明日再试") is None
+
+
+def test_duration_limit_none_and_unrelated():
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    assert classify_duration_limited(None) is None
+    assert classify_duration_limited("普通网络错误") is None
+
+
+def test_duration_limit_reads_cause_chain():
+    from lib.generation.quota_exhaustion import classify_duration_limited
+
+    inner = RuntimeError("10s 视频请明日再试")
+    outer = RuntimeError("submit failed")
+    outer.__cause__ = inner
+    assert classify_duration_limited(outer) == 10

@@ -239,6 +239,55 @@ class TestPickMember:
     def test_returns_none_when_empty(self):
         assert pick_member((), availability={}, occupied={}, capacity={}) is None
 
+    def test_skips_duration_limited_member_for_long_request(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(duration_limit_seconds=5)},
+            occupied={"a": 0, "b": 0},
+            capacity={"a": 3, "b": 3},
+            request_seconds=10,
+        )
+        assert chosen is not None
+        assert chosen.provider_id == "b"
+
+    def test_keeps_duration_limited_member_for_short_request(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        # a 上限 5s，请求 5s（≤上限）→ a 仍可选；平手按位置取 a
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(duration_limit_seconds=5)},
+            occupied={"a": 0, "b": 0},
+            capacity={"a": 3, "b": 3},
+            request_seconds=5,
+        )
+        assert chosen is not None
+        assert chosen.provider_id == "a"
+
+    def test_ignores_duration_limit_when_request_seconds_unknown(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        # 时长未知（None）不按时长过滤，a 仍可选
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(duration_limit_seconds=5)},
+            occupied={"a": 0, "b": 0},
+            capacity={"a": 3, "b": 3},
+            request_seconds=None,
+        )
+        assert chosen is not None
+        assert chosen.provider_id == "a"
+
+    def test_returns_none_when_only_member_duration_limited_for_long_request(self):
+        members = _members((0, "a", "m"))
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(duration_limit_seconds=5)},
+            occupied={"a": 0},
+            capacity={"a": 3},
+            request_seconds=10,
+        )
+        assert chosen is None
+
 
 class TestHasAnyAvailableMember:
     def test_true_when_a_member_is_available_even_if_occupied(self):
@@ -276,4 +325,43 @@ class TestHasAnyAvailableMember:
                 capacity={"a": 3, "b": 3},
             )
             is False
+        )
+
+    def test_skips_duration_limited_member_for_long_request(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        assert (
+            has_any_available_member(
+                members,
+                availability={"a": MemberAvailability(duration_limit_seconds=5)},
+                capacity={"a": 3, "b": 3},
+                request_seconds=10,
+            )
+            is True
+        )
+
+    def test_false_when_all_duration_limited_for_long_request(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        assert (
+            has_any_available_member(
+                members,
+                availability={
+                    "a": MemberAvailability(duration_limit_seconds=5),
+                    "b": MemberAvailability(duration_limit_seconds=5),
+                },
+                capacity={"a": 3, "b": 3},
+                request_seconds=10,
+            )
+            is False
+        )
+
+    def test_true_when_duration_limited_but_request_short(self):
+        members = _members((0, "a", "m"))
+        assert (
+            has_any_available_member(
+                members,
+                availability={"a": MemberAvailability(duration_limit_seconds=5)},
+                capacity={"a": 3},
+                request_seconds=5,
+            )
+            is True
         )

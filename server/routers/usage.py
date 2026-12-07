@@ -28,10 +28,12 @@ from lib.db.repositories.usage_repo import (
     UsageSessionCursor,
     as_utc,
 )
+from lib.generation.task_failure import render_failure
 from lib.i18n import _, translate_or
+from lib.i18n.display_names import DisplayNames
 from lib.infra.api_errors import NotFoundError, UnprocessableError
 from lib.project.project_manager import get_project_manager
-from server.i18n import Locale, Translator
+from server.i18n import DisplayNamesCatalog, Locale, Translator
 from server.services.project.episode_item_refs import with_episode_item_refs
 
 router = APIRouter()
@@ -156,6 +158,7 @@ def _multi(value: str | None) -> tuple[str, ...]:
 @router.get("/usage/records", response_model=UsageRecordPage)
 async def list_usage_records(
     _t: Translator,
+    names: DisplayNamesCatalog,
     project_name: str | None = Query(None, description="项目名称；端点试跑记录用空串"),
     provider: str | None = Query(None, description="供应商 id，逗号分隔多选"),
     model: str | None = Query(None, description="模型，逗号分隔多选"),
@@ -194,7 +197,7 @@ async def list_usage_records(
             cursor=decoded,
             order_by_finished=order == "finished",
         )
-    page["items"] = await asyncio.to_thread(_present_records, page["items"], _t)
+    page["items"] = await asyncio.to_thread(_present_records, page["items"], _t, names)
     return UsageRecordPage.model_validate(page)
 
 
@@ -224,21 +227,42 @@ def _project_titles(project_names: Iterable[str]) -> dict[str, str]:
     return titles
 
 
-def _present_records(items: list[dict[str, Any]], translate: Callable[..., str] = _) -> list[dict[str, Any]]:
+def _present_records(
+    items: list[dict[str, Any]],
+    translate: Callable[..., str] = _,
+    names: DisplayNames | None = None,
+) -> list[dict[str, Any]]:
     titles = _project_titles(item["project_name"] for item in items)
     return [
-        {**item, "project_title": titles.get(item["project_name"])} for item in _with_segment_refs(items, translate)
+        _localize_record({**item, "project_title": titles.get(item["project_name"])}, translate, names)
+        for item in _with_segment_refs(items, translate)
     ]
 
 
+def _localize_record(record: dict[str, Any], translate: Callable[..., str], names: DisplayNames | None) -> dict[str, Any]:
+    """把调用记录的失败原文渲染成请求语言的友好文案。
+
+    任务侧写入的 ``error_message`` 是 ``[code] {params}`` 结构化串，读侧用同一套
+    ``render_failure`` 渲染，与任务列表口径一致；``error_code`` / ``error_params`` 原样保留，
+    前端仍可用它们做短语映射与原始码展示。非结构化原文与空值原样透传。
+    """
+    message = record.get("error_message")
+    if not message or names is None:
+        return record
+    rendered = render_failure(message, translate, names)
+    if rendered == message:
+        return record
+    return {**record, "error_message": rendered}
+
+
 @router.get("/usage/records/{record_id}", response_model=UsageRecordDetail)
-async def get_usage_record(record_id: int, _t: Translator) -> UsageRecordDetail:
+async def get_usage_record(record_id: int, _t: Translator, names: DisplayNamesCatalog) -> UsageRecordDetail:
     async with async_session_factory() as session:
         record = await UsageRepository(session).get_record(record_id)
         if record is None:
             raise NotFoundError("usage_record_not_found")
         in_settings = await _provider_in_settings(session, record.get("provider") or "")
-    [record] = await asyncio.to_thread(_present_records, [record], _t)
+    [record] = await asyncio.to_thread(_present_records, [record], _t, names)
     return UsageRecordDetail.model_validate({**record, "provider_in_settings": in_settings})
 
 

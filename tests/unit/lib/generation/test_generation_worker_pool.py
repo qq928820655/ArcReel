@@ -201,6 +201,105 @@ async def test_pool_expand_syncs_payload_bucket_keys_into_memory_task() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pool_expand_skips_duration_limited_member_for_long_video() -> None:
+    """视频任务 payload 带 10s 时长时，5s 额度受限的成员应被跳过、选另一个可用的。"""
+    members = (
+        PoolMember(position=0, provider_id="custom-2", model_id="m"),
+        PoolMember(position=1, provider_id="custom-5", model_id="m"),
+    )
+    queue = _PoolQueue([])
+    worker = _pool_worker(
+        queue,
+        PoolTable(_members={1: members}, _availability={"custom-2": MemberAvailability(duration_limit_seconds=5)}),
+        {"custom-2": 3, "custom-5": 3},
+    )
+    task = {
+        "task_id": "t1",
+        "media_type": "video",
+        "provider_id": "pool-1",
+        "payload": {"duration_seconds": 10, "script_file": "episode_74.json"},
+    }
+
+    expanded = await worker._expand_pool_task(task, "video")
+
+    assert expanded is not None
+    assert expanded["provider_id"] == "custom-5"
+
+
+@pytest.mark.asyncio
+async def test_pool_expand_keeps_duration_limited_member_for_short_video() -> None:
+    """请求 5s 未超过成员上限 5s，仍可用该成员（平手按位置取前者）。"""
+    members = (
+        PoolMember(position=0, provider_id="custom-2", model_id="m"),
+        PoolMember(position=1, provider_id="custom-5", model_id="m"),
+    )
+    queue = _PoolQueue([])
+    worker = _pool_worker(
+        queue,
+        PoolTable(_members={1: members}, _availability={"custom-2": MemberAvailability(duration_limit_seconds=5)}),
+        {"custom-2": 3, "custom-5": 3},
+    )
+    task = {
+        "task_id": "t1",
+        "media_type": "video",
+        "provider_id": "pool-1",
+        "payload": {"duration_seconds": 5},
+    }
+
+    expanded = await worker._expand_pool_task(task, "video")
+
+    assert expanded is not None
+    assert expanded["provider_id"] == "custom-2"
+
+
+@pytest.mark.asyncio
+async def test_pool_expand_reads_reference_video_duration_from_request_options() -> None:
+    """reference_video 的时长在 reference_request_options.confirmed_request_duration_seconds。"""
+    members = (
+        PoolMember(position=0, provider_id="custom-2", model_id="m"),
+        PoolMember(position=1, provider_id="custom-5", model_id="m"),
+    )
+    queue = _PoolQueue([])
+    worker = _pool_worker(
+        queue,
+        PoolTable(_members={1: members}, _availability={"custom-2": MemberAvailability(duration_limit_seconds=5)}),
+        {"custom-2": 3, "custom-5": 3},
+    )
+    task = {
+        "task_id": "t1",
+        "media_type": "video",
+        "provider_id": "pool-1",
+        "payload": {"reference_request_options": {"confirmed_request_duration_seconds": 10}},
+    }
+
+    expanded = await worker._expand_pool_task(task, "video")
+
+    assert expanded is not None
+    assert expanded["provider_id"] == "custom-5"
+
+
+@pytest.mark.asyncio
+async def test_pool_expand_ignores_duration_limit_when_duration_unknown() -> None:
+    """任务无时长字段时不按时长过滤，受限成员仍可选（保持旧行为，宁可不过滤也不误踢）。"""
+    members = (
+        PoolMember(position=0, provider_id="custom-2", model_id="m"),
+        PoolMember(position=1, provider_id="custom-5", model_id="m"),
+    )
+    queue = _PoolQueue([])
+    worker = _pool_worker(
+        queue,
+        PoolTable(_members={1: members}, _availability={"custom-2": MemberAvailability(duration_limit_seconds=5)}),
+        {"custom-2": 3, "custom-5": 3},
+    )
+    task = {"task_id": "t1", "media_type": "video", "provider_id": "pool-1", "payload": {"script_file": "e.json"}}
+
+    expanded = await worker._expand_pool_task(task, "video")
+
+    assert expanded is not None
+    assert expanded["provider_id"] == "custom-2"
+
+
+@pytest.mark.asyncio
 async def test_warn_empty_pool_distinguishes_empty_table_from_missing_pool(caplog: pytest.LogCaptureFixture) -> None:
     """缺口③回归：池表整表为空 vs 单池缺失要给出不同告警，前者提示 reload 未执行。
 

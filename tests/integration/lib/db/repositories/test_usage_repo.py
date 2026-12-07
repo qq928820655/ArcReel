@@ -974,6 +974,23 @@ class TestSettleInterruptedPendingCalls:
         )
         await async_session.commit()
 
+    async def _seed_task_with_error(self, async_session, task_id: str, status: str, error_message: str) -> None:
+        now = datetime(2026, 1, 1, tzinfo=UTC)
+        async_session.add(
+            Task(
+                task_id=task_id,
+                project_name="demo",
+                task_type="video",
+                media_type="video",
+                resource_id="E1S01",
+                status=status,
+                error_message=error_message,
+                queued_at=now,
+                updated_at=now,
+            )
+        )
+        await async_session.commit()
+
     async def _seed_pending_call(self, async_session, *, task_id: str | None = None) -> int:
         return await UsageRepository(async_session).start_call(
             project_name="demo",
@@ -1082,6 +1099,33 @@ class TestSettleInterruptedPendingCalls:
         row = await self._row(async_session, call_id)
         assert row.status == "failed"
         assert row.error_code is None
+
+    async def test_failed_task_failure_reason_is_carried_into_call(self, async_session):
+        """重启丢任务的 failed 任务自带失败码与原文：收口要把原因带到使用记录，不能显示「失败但无原因」。"""
+        from lib.generation.task_failure import encode_failure
+
+        raw = encode_failure("restart_lost_no_job_id")
+        await self._seed_task_with_error(async_session, "t-lost", "failed", raw)
+        call_id = await self._seed_pending_call(async_session, task_id="t-lost")
+
+        await UsageRepository(async_session).settle_interrupted_pending_calls(taskless_started_before=utc_now())
+
+        row = await self._row(async_session, call_id)
+        assert row.status == "failed"
+        assert row.error_code == "restart_lost_no_job_id"
+        assert row.error_message == raw
+
+    async def test_failed_task_with_unstructured_message_carries_raw_without_code(self, async_session):
+        """任务失败原文不是结构化 ``[code]`` 时：保留原文供读侧展示，错误码留空。"""
+        await self._seed_task_with_error(async_session, "t-raw", "failed", "上游返回 500")
+        call_id = await self._seed_pending_call(async_session, task_id="t-raw")
+
+        await UsageRepository(async_session).settle_interrupted_pending_calls(taskless_started_before=utc_now())
+
+        row = await self._row(async_session, call_id)
+        assert row.status == "failed"
+        assert row.error_code is None
+        assert row.error_message == "上游返回 500"
 
     @pytest.mark.parametrize("task_status", ["queued", "running"])
     async def test_call_of_live_task_is_left_pending(self, async_session, task_status):

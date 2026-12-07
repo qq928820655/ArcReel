@@ -180,6 +180,79 @@ class TestAvailabilityRepo:
         repo = SourcePoolRepository(db_session)
         assert await repo.clear_availability(provider_id="custom-404", media_type="video") is False
 
+    async def test_upsert_persists_duration_limit(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            duration_limit_seconds=5,
+            last_reset_on=None,
+        )
+        await db_session.commit()
+
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.duration_limit_seconds == 5
+
+    async def test_upsert_clears_duration_limit_when_omitted(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            duration_limit_seconds=5,
+            last_reset_on=None,
+        )
+        await db_session.commit()
+        await repo.upsert_availability(
+            provider_id="custom-2", media_type="video", quota_streak=0, network_streak=0, last_reset_on=None
+        )
+        await db_session.commit()
+
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.duration_limit_seconds is None
+
+    async def test_clear_availability_resets_duration_limit(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            duration_limit_seconds=5,
+            last_reset_on=date(2026, 1, 1),
+        )
+        await db_session.commit()
+
+        assert await repo.clear_availability(provider_id="custom-2", media_type="video") is True
+        await db_session.commit()
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.duration_limit_seconds is None
+
+    async def test_reset_clears_duration_limit(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=0,
+            network_streak=0,
+            duration_limit_seconds=5,
+            last_reset_on=date(2025, 12, 31),
+        )
+        await db_session.commit()
+
+        changed = await repo.reset_availability_before(media_type="video", today=date(2026, 1, 1))
+        await db_session.commit()
+        assert changed == 1
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.duration_limit_seconds is None
+
 
 @pytest.mark.asyncio
 class TestPoolTaskMonitor:

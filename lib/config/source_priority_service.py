@@ -23,6 +23,7 @@ from lib.config.source_priority import (
     state_scope,
 )
 from lib.generation.quota_exhaustion import (
+    classify_duration_limited,
     classify_network_unreachable,
     classify_quota_exhaustion,
     classify_rate_limited,
@@ -60,6 +61,8 @@ class TaskOutcome:
     quota_exhausted: bool
     network_unreachable: bool
     rate_limited: bool
+    #: 分时长额度上限：失败时该源还能生成的最大视频时长（秒），``None`` 表示无此限制。
+    duration_limit_seconds: int | None = None
 
 
 def task_outcome(
@@ -83,6 +86,9 @@ def task_outcome(
     if not isinstance(project_name, str) or not project_name:
         return None
     failed = not succeeded
+    # 分时长额度：仅失败时判定。整源额度耗尽优先——那种情况整源当天被 quota_streak 剔除，
+    # 不再记时长上限，避免「整源不可用」与「只能出短时长」两条信号互相打架。
+    duration_limit = None if succeeded else classify_duration_limited(exc)
     return TaskOutcome(
         media_type=media_type,
         project_name=project_name,
@@ -93,6 +99,7 @@ def task_outcome(
         quota_exhausted=failed and classify_quota_exhaustion(exc),
         network_unreachable=failed and classify_network_unreachable(exc),
         rate_limited=failed and classify_rate_limited(exc),
+        duration_limit_seconds=duration_limit,
     )
 
 
@@ -120,8 +127,14 @@ class SourcePriorityService:
         if outcome is None or outcome.media_type not in WIRED_MEDIA_TYPES:
             return
         # 供应商可用态独立于多源优先级配置：额度/网络/限流是账户级事实，汇总源展开也读它。先记一次，
-        # 与是否配置了多源无关（失败时按阈值标记当天不可用，成功清零）。
-        if outcome.succeeded or outcome.quota_exhausted or outcome.network_unreachable or outcome.rate_limited:
+        # 与是否配置了多源无关（失败时按阈值标记当天不可用，成功清零）。分时长额度同样记进可用态。
+        if (
+            outcome.succeeded
+            or outcome.quota_exhausted
+            or outcome.network_unreachable
+            or outcome.rate_limited
+            or outcome.duration_limit_seconds is not None
+        ):
             try:
                 await self._record_provider_availability(outcome)
             except Exception:
@@ -146,7 +159,7 @@ class SourcePriorityService:
             )
 
     async def _record_provider_availability(self, outcome: TaskOutcome) -> None:
-        """把一次任务终态并入供应商可用态表：成功清零，额度/网络按阈值累计。
+        """把一次任务终态并入供应商可用态表：成功清零，额度/网络按阈值累计，分时长额度记上限。
 
         只对真实供应商记录；池虚拟 id（``pool-<id>``）不是真实账户，跳过。
         """
@@ -161,6 +174,7 @@ class SourcePriorityService:
             prev_quota = row.quota_streak if row is not None else 0
             prev_network = row.network_streak if row is not None else 0
             prev_rate = row.rate_limit_streak if row is not None else 0
+            prev_duration = row.duration_limit_seconds if row is not None else None
             new_quota, new_network, new_rate = advance_member_state(
                 quota_streak=prev_quota,
                 network_streak=prev_network,
@@ -170,7 +184,21 @@ class SourcePriorityService:
                 rate_limited=outcome.rate_limited,
                 succeeded=outcome.succeeded,
             )
-            if new_quota == prev_quota and new_network == prev_network and new_rate == prev_rate and row is not None:
+            # 分时长额度：成功或整源额度耗尽时清空（整源已由 quota_streak 剔除，留着时长上限没有意义）；
+            # 仅「分时长受限」失败写入上限。其它失败（网络/限流/内容）不动这一列，保留既有上限。
+            if outcome.succeeded or outcome.quota_exhausted:
+                new_duration: int | None = None
+            elif outcome.duration_limit_seconds is not None:
+                new_duration = outcome.duration_limit_seconds
+            else:
+                new_duration = prev_duration
+            if (
+                new_quota == prev_quota
+                and new_network == prev_network
+                and new_rate == prev_rate
+                and new_duration == prev_duration
+                and row is not None
+            ):
                 return
             await repo.upsert_availability(
                 provider_id=outcome.provider_id,
@@ -178,6 +206,7 @@ class SourcePriorityService:
                 quota_streak=new_quota,
                 network_streak=new_network,
                 rate_limit_streak=new_rate,
+                duration_limit_seconds=new_duration,
                 last_reset_on=row.last_reset_on if row is not None else None,
             )
             await session.commit()

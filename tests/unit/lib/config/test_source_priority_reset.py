@@ -124,3 +124,43 @@ async def test_loop_sleeps_until_the_next_beijing_midnight(file_db_factory, monk
 
     assert slept
     assert abs(slept[0] - 3600.0) < 1.0
+
+
+async def test_reset_due_calls_after_reset_to_refresh_worker(file_db_factory):
+    """零点只改 DB；after_reset 负责让 worker 重新装载内存里的汇总源可用态。"""
+    await _move_to_second_row(file_db_factory)
+    calls: list[str] = []
+
+    async def _refresh() -> None:
+        calls.append("reloaded")
+
+    changed = await source_priority_reset.reset_due(file_db_factory, after_reset=_refresh)
+
+    assert changed == 1
+    assert calls == ["reloaded"]
+
+
+async def test_reset_due_skips_after_reset_when_db_fails(db_session: AsyncSession):
+    """DB 重置失败时不刷新 worker：内存视图保持原样，避免半更新。"""
+
+    class _BrokenFactory:
+        def __call__(self):
+            raise RuntimeError("db unavailable")
+
+    calls: list[str] = []
+
+    async def _refresh() -> None:
+        calls.append("reloaded")
+
+    assert await source_priority_reset.reset_due(_BrokenFactory(), after_reset=_refresh) == 0
+    assert calls == []
+
+
+async def test_reset_due_swallows_after_reset_errors(file_db_factory):
+    """刷新回调失败只记日志，不影响重置结果。"""
+    await _move_to_second_row(file_db_factory)
+
+    async def _boom() -> None:
+        raise RuntimeError("worker reload failed")
+
+    assert await source_priority_reset.reset_due(file_db_factory, after_reset=_boom) == 1

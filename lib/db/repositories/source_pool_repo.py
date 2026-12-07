@@ -257,6 +257,7 @@ class SourcePoolRepository(BaseRepository):
         quota_streak: int,
         network_streak: int,
         rate_limit_streak: int = 0,
+        duration_limit_seconds: int | None = None,
         last_reset_on: date | None,
     ) -> None:
         row = await self.get_availability(provider_id=provider_id, media_type=media_type)
@@ -268,6 +269,7 @@ class SourcePoolRepository(BaseRepository):
                     quota_streak=quota_streak,
                     network_streak=network_streak,
                     rate_limit_streak=rate_limit_streak,
+                    duration_limit_seconds=duration_limit_seconds,
                     last_reset_on=last_reset_on,
                 )
             )
@@ -275,6 +277,7 @@ class SourcePoolRepository(BaseRepository):
             row.quota_streak = quota_streak
             row.network_streak = network_streak
             row.rate_limit_streak = rate_limit_streak
+            row.duration_limit_seconds = duration_limit_seconds
             row.last_reset_on = last_reset_on
         await self.session.flush()
 
@@ -289,6 +292,7 @@ class SourcePoolRepository(BaseRepository):
         row.quota_streak = 0
         row.network_streak = 0
         row.rate_limit_streak = 0
+        row.duration_limit_seconds = None
         await self.session.flush()
         return True
 
@@ -298,11 +302,16 @@ class SourcePoolRepository(BaseRepository):
         count = 0
         for row in rows:
             if (row.last_reset_on is None or row.last_reset_on < today) and (
-                row.quota_streak or row.network_streak or row.rate_limit_streak or row.last_reset_on != today
+                row.quota_streak
+                or row.network_streak
+                or row.rate_limit_streak
+                or row.duration_limit_seconds is not None
+                or row.last_reset_on != today
             ):
                 row.quota_streak = 0
                 row.network_streak = 0
                 row.rate_limit_streak = 0
+                row.duration_limit_seconds = None
                 row.last_reset_on = today
                 count += 1
         if count:

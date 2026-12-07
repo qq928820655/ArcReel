@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
 
 import httpx
@@ -264,3 +265,44 @@ def classify_network_unreachable(exc: BaseException | None) -> bool:
     if exc is None:
         return False
     return any(isinstance(candidate, _NETWORK_UNREACHABLE_ERRORS) for candidate in _cause_chain(exc))
+
+
+#: 「分时长额度」的触发词：明确说「更长的暂时生成不了，明天再来」，而不是整号耗尽。
+#: 必须同时出现时长数字才成立——只有这些词没有秒数，无法定出可用上限。
+_DURATION_LIMIT_SIGNALS: tuple[str, ...] = (
+    "明日再试",
+    "明天再试",
+    "明日重试",
+    "明天重试",
+    "暂时无法生成",
+    "暂不支持生成",
+)
+
+#: 从文案里抓「N 秒」/「Ns」/「N 秒视频」。上限取命中的最小值：文案会同时列出可用的短时长与
+#: 不可用的长时长（如「5s 可、10 秒明日再试」），可用的上限是其中最小的那个。
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:s|S|秒)", re.IGNORECASE)
+
+
+def classify_duration_limited(exc: BaseException | str | None) -> int | None:
+    """这次失败是否属于「分时长额度耗尽」；是则返回该源当前可用的最大时长（秒，向下取整）。
+
+    号池型视频源会按时长分档扣额度：短时长（如 5s）当天还有额度、更长时长（如 10s）要等次日。
+    这类失败**不是整号不可用**——继续把短时长任务分给它是可以的，只是长时长要跳过。返回上限供
+    分配侧按时长过滤；整号耗尽（没有可用账号等）不走这里，返回 ``None`` 交给额度判定。
+
+    取向上与额度判定一致：必须命中「明日再试」一类的时长受限信号词、且文案里能抓到秒数，才
+    认定为分时长受限。只提到「秒」而没有受限信号（如普通超时、时长不支持的硬性报错）不算。
+    """
+    if exc is None:
+        return None
+    if isinstance(exc, str):
+        candidates = [exc.lower()]
+    else:
+        candidates = [_haystack(candidate) for candidate in _cause_chain(exc)]
+    for haystack in candidates:
+        if not any(signal in haystack for signal in _DURATION_LIMIT_SIGNALS):
+            continue
+        durations = [int(float(m)) for m in _DURATION_TOKEN_RE.findall(haystack) if float(m) > 0]
+        if durations:
+            return min(durations)
+    return None

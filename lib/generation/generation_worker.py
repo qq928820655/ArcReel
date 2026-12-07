@@ -148,6 +148,28 @@ def _parse_lane_max(config: dict[str, str], key: str, default: int, provider_id:
     return max(0, parsed)
 
 
+def _task_request_seconds(task: dict[str, Any]) -> int | None:
+    """从任务里尽力取待生成视频的时长（秒），供汇总源按时长过滤成员。
+
+    两种视频任务的时长落点不同：``video`` 在 payload 的 ``duration_seconds``；
+    ``reference_video`` 在 ``reference_request_options.confirmed_request_duration_seconds``。
+    取不到（旧任务、选项为空、非整数）时返回 ``None``——分配侧据此不做时长过滤，保持原行为，
+    宁可不过滤也不把可用成员误踢掉。
+    """
+    payload = task.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    for value in (
+        payload.get("duration_seconds"),
+        (payload.get("reference_request_options") or {}).get("confirmed_request_duration_seconds")
+        if isinstance(payload.get("reference_request_options"), dict)
+        else None,
+    ):
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+    return None
+
+
 @dataclass
 class CapacityTable:
     """Per-provider concurrency limits keyed by ``provider_id × media_type``.
@@ -628,6 +650,7 @@ class GenerationWorker:
                     quota_streak=row.quota_streak,
                     network_streak=row.network_streak,
                     rate_limit_streak=row.rate_limit_streak,
+                    duration_limit_seconds=row.duration_limit_seconds,
                 )
                 for row in availability_rows
             },
@@ -899,6 +922,7 @@ class GenerationWorker:
             availability=availability,
             occupied=occupied,
             capacity=capacity,
+            request_seconds=_task_request_seconds(task),
         )
         if chosen is None:
             # 还有可用成员只是都占满 → 等容量；全不可用 → 也等（次日重置），都保持 queued。
