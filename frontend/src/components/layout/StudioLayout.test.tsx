@@ -247,5 +247,77 @@ describe("StudioLayout", () => {
       fireEvent.click(close);
       expect(screen.queryByRole("textbox", { name: "Agent 输入" })).not.toBeInTheDocument();
     });
+
+    it("starts collapsed and toggles the nav below Overview from its own button, keeping Overview clickable", () => {
+      vi.spyOn(useCostStore.getState(), "debouncedFetch").mockImplementation(() => {});
+      useProjectsStore.setState({
+        currentProjectName: "demo",
+        currentProjectData: {
+          title: "Demo",
+          content_mode: "drama",
+          style: "",
+          episodes: [{ episode: 1, title: "开端", script_file: "scripts/episode_1.json" }],
+          characters: {},
+          scenes: {},
+          props: {},
+        },
+      });
+      useMobileViewport();
+      const { navigate } = renderShell("/");
+
+      fireEvent.click(screen.getByRole("button", { name: "打开导航菜单" }));
+      const nav = screen.getByRole("navigation", { name: "工作区导航" });
+      // 默认折叠：只剩概览行，其余导航项隐藏
+      expect(screen.getByRole("link", { name: "项目概览" })).toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: /^角色集/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "文件" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "展开导航项" })).toBeInTheDocument();
+
+      // 点展开：概览之下的导航项出现
+      fireEvent.click(screen.getByRole("button", { name: "展开导航项" }));
+      expect(screen.getByRole("link", { name: /^角色集/ })).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "文件" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "收起导航项" })).toBeInTheDocument();
+
+      // 点概览行本身仍是导航，不切换折叠
+      fireEvent.click(screen.getByRole("link", { name: "项目概览" }));
+      act(() => navigate("/"));
+      expect(screen.getByRole("link", { name: /^角色集/ })).toBeInTheDocument();
+      expect(nav).toBeInTheDocument();
+
+      // 再点收起恢复折叠
+      fireEvent.click(screen.getByRole("button", { name: "收起导航项" }));
+      expect(screen.queryByRole("link", { name: /^角色集/ })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "展开导航项" })).toBeInTheDocument();
+    });
+
+    it("remembers the nav section collapse choice across drawer opens", () => {
+      vi.spyOn(useCostStore.getState(), "debouncedFetch").mockImplementation(() => {});
+      useProjectsStore.setState({
+        currentProjectName: "demo",
+        currentProjectData: {
+          title: "Demo",
+          content_mode: "drama",
+          style: "",
+          episodes: [{ episode: 1, title: "开端", script_file: "scripts/episode_1.json" }],
+          characters: {},
+          scenes: {},
+          props: {},
+        },
+      });
+      useMobileViewport();
+      renderShell("/");
+
+      fireEvent.click(screen.getByRole("button", { name: "打开导航菜单" }));
+      // 默认折叠，用户展开
+      fireEvent.click(screen.getByRole("button", { name: "展开导航项" }));
+      expect(screen.getByRole("link", { name: /^角色集/ })).toBeInTheDocument();
+
+      // 关掉抽屉再打开：展开选择被记住
+      fireEvent.click(screen.getByRole("button", { name: "关闭导航菜单" }));
+      fireEvent.click(screen.getByRole("button", { name: "打开导航菜单" }));
+      expect(screen.getByRole("link", { name: /^角色集/ })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "收起导航项" })).toBeInTheDocument();
+    });
   });
 });

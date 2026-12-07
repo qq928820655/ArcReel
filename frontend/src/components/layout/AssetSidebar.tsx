@@ -3,6 +3,8 @@ import { Link, useLocation } from "wouter";
 import { useTranslation } from "react-i18next";
 import {
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Clapperboard,
   FilePlus,
   FolderTree,
@@ -40,11 +42,20 @@ import { useDeleteEpisode } from "@/components/canvas/episodes/useDeleteEpisode"
 import { useMoveEpisode } from "@/components/canvas/episodes/useMoveEpisode";
 import { EpisodeCard } from "./EpisodeCard";
 import { SidebarEpisodeList } from "./SidebarEpisodeList";
+import { persistMobileNavSectionCollapsed, readMobileNavSectionCollapsed } from "./workspace-layout";
 
 interface AssetSidebarProps {
   /** 收为 56px 图标栏：只显示导航图标与集序号，名称在悬停或聚焦时显示。 */
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
+  /**
+   * 是否允许把「项目概览」之下的导航项折叠起来（移动抽屉用）。
+   *
+   * 启用后「项目概览」行右侧多一个折叠按钮：收起时只留概览行，其余导航项隐藏、分集列表
+   * 随之上移，让窄屏能更早看到分集；点概览行本身仍是导航，点按钮才切换折叠。桌面侧栏
+   * 空间充足，不传即维持完整列表。
+   */
+  navCollapseEnabled?: boolean;
 }
 
 interface NavItem {
@@ -59,7 +70,7 @@ interface NavItem {
  * 工作区侧栏：上方是工作区导航（项目概览、分集、角色、场景、道具，广告项目另有商品、没有分集），
  * 下方是分集列表（搜索、排序与每集的操作）。宽度由外壳的调宽手柄决定；折叠时收为图标栏。
  */
-export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps) {
+export function AssetSidebar({ collapsed, onCollapsedChange, navCollapseEnabled = false }: AssetSidebarProps) {
   const { t } = useTranslation(["common", "dashboard"]);
   const { currentProjectName, currentProjectData } = useProjectsStore();
   const debouncedFetchCost = useCostStore((s) => s.debouncedFetch);
@@ -67,6 +78,8 @@ export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps
   const [search, setSearch] = useState("");
   /** 新建一集对话框：undefined 为关闭，null 放在末尾，数字为插在这一集之后。 */
   const [createAfter, setCreateAfter] = useState<number | null | undefined>(undefined);
+  /** 移动抽屉里「项目概览」之下的导航项是否收起；只在 navCollapseEnabled 时生效。默认收起并记住用户选择。 */
+  const [navSectionCollapsed, setNavSectionCollapsed] = useState(readMobileNavSectionCollapsed);
 
   const episodes = currentProjectData?.episodes ?? [];
   // 广告/短片项目恒单集：隐藏「集」语义（标题/计数/搜索/添加），直达唯一视频
@@ -150,6 +163,12 @@ export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps
     return location === item.path || location.startsWith(item.path + "/");
   };
 
+  // 「项目概览」是折叠开关的锚点：启用折叠时它单独渲染并带折叠按钮，其余导航项随折叠隐藏。
+  const navToggleVisible = navCollapseEnabled && !collapsed;
+  const overviewItem = navItems[0];
+  const restNavItems = navItems.slice(1);
+  const restNavHidden = navToggleVisible && navSectionCollapsed;
+
   // 播出位置按完整账本的排列算，过滤不改变它；搜索按标题与播出位置匹配，集 ID 不参与。
   const positioned = episodes.map((ep, index) => ({ ep, position: index + 1 }));
   // ad 隐藏搜索框，残留的 search state 不参与过滤，避免唯一视频入口被吞
@@ -171,12 +190,41 @@ export function AssetSidebar({ collapsed, onCollapsedChange }: AssetSidebarProps
   return (
     <div className="@container/sidebar relative flex h-full min-w-0 flex-col">
       <nav aria-label={t("dashboard:workspace_nav_label")} className={cn("flex shrink-0 flex-col gap-0.5 p-2", collapsed && "items-center")}>
-        {navItems.map((item) =>
-          collapsed ? (
+        {collapsed ? (
+          navItems.map((item) => (
             <RailLink key={item.key} href={item.path} label={item.label} icon={item.icon} active={isNavActive(item)} />
-          ) : (
-            <NavLink key={item.key} item={item} active={isNavActive(item)} />
-          ),
+          ))
+        ) : (
+          <>
+            <div className="flex items-center gap-1">
+              <div className="min-w-0 flex-1">
+                <NavLink item={overviewItem} active={isNavActive(overviewItem)} />
+              </div>
+              {navToggleVisible && (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="shrink-0"
+                  aria-expanded={!navSectionCollapsed}
+                  aria-controls="workspace-nav-rest"
+                  aria-label={navSectionCollapsed ? t("dashboard:workspace_nav_section_expand") : t("dashboard:workspace_nav_section_collapse")}
+                  onClick={() =>
+                    setNavSectionCollapsed((v) => {
+                      const next = !v;
+                      persistMobileNavSectionCollapsed(next);
+                      return next;
+                    })
+                  }
+                >
+                  {navSectionCollapsed ? <ChevronRight aria-hidden /> : <ChevronDown aria-hidden />}
+                </Button>
+              )}
+            </div>
+            <div id="workspace-nav-rest" className="flex flex-col gap-0.5">
+              {!restNavHidden &&
+                restNavItems.map((item) => <NavLink key={item.key} item={item} active={isNavActive(item)} />)}
+            </div>
+          </>
         )}
       </nav>
 

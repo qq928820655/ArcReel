@@ -13,6 +13,7 @@ export const RESIZE_KEYBOARD_STEP = 16;
 
 const SIDEBAR_WIDTH_STORAGE_KEY = "arcreel_workspace_sidebar_width";
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "arcreel_workspace_sidebar_collapsed";
+const MOBILE_NAV_COLLAPSED_STORAGE_KEY = "arcreel_mobile_nav_section_collapsed";
 
 export function clampSidebarWidth(value: number): number {
   if (!Number.isFinite(value)) return SIDEBAR_DEFAULT_WIDTH;
@@ -51,6 +52,21 @@ export function readSidebarCollapsed(): boolean {
 
 export function persistSidebarCollapsed(collapsed: boolean): void {
   writeStorage(SIDEBAR_COLLAPSED_STORAGE_KEY, String(collapsed));
+}
+
+/**
+ * 移动抽屉里「项目概览」之下导航项的折叠状态。
+ *
+ * 默认收起：窄屏首屏高度宝贵，收起后分集列表能更早露出；用户展开过一次后记住选择。
+ * 没写过时返回 ``true``（折叠），写过则按存储值。
+ */
+export function readMobileNavSectionCollapsed(): boolean {
+  const raw = readStorage(MOBILE_NAV_COLLAPSED_STORAGE_KEY);
+  return raw === null ? true : raw === "true";
+}
+
+export function persistMobileNavSectionCollapsed(collapsed: boolean): void {
+  writeStorage(MOBILE_NAV_COLLAPSED_STORAGE_KEY, String(collapsed));
 }
 
 /**

@@ -318,7 +318,7 @@ export function StudioLayout({ children }: StudioLayoutProps) {
                   </Button>
                 </div>
                 <div className="min-h-0 flex-1">
-                  <AssetSidebar collapsed={false} onCollapsedChange={() => setMobileSidebarOpen(false)} />
+                  <AssetSidebar collapsed={false} onCollapsedChange={() => setMobileSidebarOpen(false)} navCollapseEnabled />
                 </div>
               </div>
             </div>

@@ -2850,6 +2850,8 @@ export default {
   'skill_name_adapt_custom_endpoint': 'Điều chỉnh điểm cuối gọi tùy chỉnh',
   'workspace_nav_characters': 'Nhân vật',
   'workspace_nav_overview': 'Tổng quan',
+  'workspace_nav_section_collapse': 'Thu gọn điều hướng',
+  'workspace_nav_section_expand': 'Mở rộng điều hướng',
   'workspace_nav_props': 'Đạo cụ',
   'ad_script_generate': 'AI tạo kịch bản',
   'ad_script_regenerate': 'Tạo lại kịch bản',

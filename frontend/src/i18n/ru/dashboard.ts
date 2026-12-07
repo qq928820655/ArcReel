@@ -2818,6 +2818,8 @@ export default {
   'media_upload_failed': 'Не удалось загрузить: {{message}}',
   'media_refresh_failed': 'Загружено, но список не удалось обновить: {{message}}',
   'workspace_nav_overview': 'Обзор',
+  'workspace_nav_section_collapse': 'Свернуть навигацию',
+  'workspace_nav_section_expand': 'Развернуть навигацию',
   'workspace_nav_episodes': 'Серии',
   'workspace_nav_characters': 'Персонажи',
   'workspace_nav_scenes': 'Сцены',
