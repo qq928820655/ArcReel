@@ -258,6 +258,7 @@ class SourcePoolRepository(BaseRepository):
         network_streak: int,
         rate_limit_streak: int = 0,
         duration_limit_seconds: int | None = None,
+        manually_disabled: bool = False,
         last_reset_on: date | None,
     ) -> None:
         row = await self.get_availability(provider_id=provider_id, media_type=media_type)
@@ -270,6 +271,7 @@ class SourcePoolRepository(BaseRepository):
                     network_streak=network_streak,
                     rate_limit_streak=rate_limit_streak,
                     duration_limit_seconds=duration_limit_seconds,
+                    manually_disabled=manually_disabled,
                     last_reset_on=last_reset_on,
                 )
             )
@@ -278,6 +280,7 @@ class SourcePoolRepository(BaseRepository):
             row.network_streak = network_streak
             row.rate_limit_streak = rate_limit_streak
             row.duration_limit_seconds = duration_limit_seconds
+            row.manually_disabled = manually_disabled
             row.last_reset_on = last_reset_on
         await self.session.flush()
 
@@ -293,11 +296,47 @@ class SourcePoolRepository(BaseRepository):
         row.network_streak = 0
         row.rate_limit_streak = 0
         row.duration_limit_seconds = None
+        row.manually_disabled = False
+        await self.session.flush()
+        return True
+
+    async def set_manually_disabled(
+        self, *, provider_id: str, media_type: str, disabled: bool, today: date
+    ) -> bool:
+        """手动「今日停用 / 恢复」某成员：只切手动标记，不动三个 streak 与时长上限。
+
+        停用时补一行（若不存在），并把 ``last_reset_on`` 推到今天，确保当天不再被每日重置清掉；
+        恢复时只清标记。返回是否命中了现存行（新建时为 ``False``）。
+        """
+        row = await self.get_availability(provider_id=provider_id, media_type=media_type)
+        if row is None:
+            if not disabled:
+                return False
+            self.session.add(
+                ProviderAvailabilityState(
+                    provider_id=provider_id,
+                    media_type=media_type,
+                    quota_streak=0,
+                    network_streak=0,
+                    rate_limit_streak=0,
+                    duration_limit_seconds=None,
+                    manually_disabled=True,
+                    last_reset_on=today,
+                )
+            )
+            await self.session.flush()
+            return False
+        row.manually_disabled = disabled
+        if disabled:
+            row.last_reset_on = today
         await self.session.flush()
         return True
 
     async def reset_availability_before(self, *, media_type: str, today: date) -> int:
-        """把 ``last_reset_on`` 早于今天的行清零（每日重置）。返回受影响行数。"""
+        """把 ``last_reset_on`` 早于今天的行清零（每日重置）。返回受影响行数。
+
+        手动「今日停用」与三个 streak 同一套当天语义：跨天后一并清除，成员次日自动恢复。
+        """
         rows = await self.list_availability(media_type)
         count = 0
         for row in rows:
@@ -306,12 +345,14 @@ class SourcePoolRepository(BaseRepository):
                 or row.network_streak
                 or row.rate_limit_streak
                 or row.duration_limit_seconds is not None
+                or row.manually_disabled
                 or row.last_reset_on != today
             ):
                 row.quota_streak = 0
                 row.network_streak = 0
                 row.rate_limit_streak = 0
                 row.duration_limit_seconds = None
+                row.manually_disabled = False
                 row.last_reset_on = today
                 count += 1
         if count:

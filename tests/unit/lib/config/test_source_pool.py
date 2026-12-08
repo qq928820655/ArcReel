@@ -154,6 +154,10 @@ class TestAdvanceMemberState:
         )
         assert is_member_unavailable(quota_streak=1, network_streak=4, rate_limit_streak=2) is False
 
+    def test_is_member_unavailable_when_manually_disabled(self):
+        # 手动今日停用即使三个 streak 全 0 也判不可用。
+        assert is_member_unavailable(quota_streak=0, network_streak=0, manually_disabled=True) is True
+
 
 def _members(*specs: tuple[int, str, str]) -> tuple[PoolMember, ...]:
     return tuple(PoolMember(position=p, provider_id=prov, model_id=m) for p, prov, m in specs)
@@ -188,6 +192,17 @@ class TestPickMember:
         chosen = pick_member(
             members,
             availability={"a": MemberAvailability(quota_streak=QUOTA_STREAK_THRESHOLD)},
+            occupied={"a": 0, "b": 1},
+            capacity={"a": 3, "b": 3},
+        )
+        assert chosen is not None
+        assert chosen.provider_id == "b"
+
+    def test_skips_manually_disabled_member(self):
+        members = _members((0, "a", "m"), (1, "b", "m"))
+        chosen = pick_member(
+            members,
+            availability={"a": MemberAvailability(manually_disabled=True)},
             occupied={"a": 0, "b": 1},
             capacity={"a": 3, "b": 3},
         )

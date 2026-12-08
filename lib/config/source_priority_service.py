@@ -183,6 +183,9 @@ class SourcePriorityService:
             prev_network = row.network_streak if row is not None else 0
             prev_rate = row.rate_limit_streak if row is not None else 0
             prev_duration = row.duration_limit_seconds if row is not None else None
+            # 手动「今日停用」不随任务终态变化：用户在途任务结束前亲手关掉某源，这次成功/失败不应把它
+            # 悄悄放回池里。只有每日重置或用户点「恢复」才清除该标记。
+            prev_manually_disabled = row.manually_disabled if row is not None else False
             new_quota, new_network, new_rate = advance_member_state(
                 quota_streak=prev_quota,
                 network_streak=prev_network,
@@ -215,6 +218,7 @@ class SourcePriorityService:
                 network_streak=new_network,
                 rate_limit_streak=new_rate,
                 duration_limit_seconds=new_duration,
+                manually_disabled=prev_manually_disabled,
                 last_reset_on=row.last_reset_on if row is not None else None,
             )
             await session.commit()
@@ -229,6 +233,7 @@ class SourcePriorityService:
                         network_streak=new_network,
                         rate_limit_streak=new_rate,
                         duration_limit_seconds=new_duration,
+                        manually_disabled=prev_manually_disabled,
                     ),
                 )
             except Exception:

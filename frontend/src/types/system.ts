@@ -305,8 +305,10 @@ export interface PoolMemberAvailability {
   network_streak: number;
   rate_limit_streak: number;
   available: boolean;
-  /** 命中的不可用维度：quota / rate_limit / network；可用时为 null。 */
-  unavailable_reason: "quota" | "rate_limit" | "network" | null;
+  /** 命中的不可用维度：quota / rate_limit / network / manual（手动今日停用）；可用时为 null。 */
+  unavailable_reason: "quota" | "rate_limit" | "network" | "manual" | null;
+  /** 是否被用户手动「今日停用」，次日零点自动恢复。 */
+  manually_disabled: boolean;
 }
 
 /** 汇总源自己的能力视图（GET /system/source-pools/{id}/capabilities）：形状对齐自定义供应商模型的能力视图。 */

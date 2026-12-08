@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import JSON, Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from lib.db.base import Base, utc_now
@@ -79,6 +79,9 @@ class ProviderAvailabilityState(Base):
     # 耗尽）。号池型源会按时长分档扣额度——「5s 可、10s 明日再试」时这里记 5，分配时 >5s 的任务
     # 跳过它、≤5s 的仍可用。成功一次或整源额度耗尽（此时整源已被 quota_streak 剔除）都清空本列。
     duration_limit_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 手动「今日停用」：用户发现实际限流而自动检测尚未达阈值时，亲手把该源标为当天不再分配。
+    # 与额度/网络/限流 streak 同一套「当天不可用」语义，北京零点每日重置时一并清除，次日自动恢复。
+    manually_disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     last_reset_on: Mapped[date | None] = mapped_column(Date, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now

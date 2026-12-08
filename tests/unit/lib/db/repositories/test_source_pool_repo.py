@@ -253,6 +253,83 @@ class TestAvailabilityRepo:
         assert row is not None
         assert row.duration_limit_seconds is None
 
+    async def test_set_manually_disabled_creates_row_when_missing(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        hit = await repo.set_manually_disabled(
+            provider_id="custom-2", media_type="video", disabled=True, today=date(2026, 1, 1)
+        )
+        await db_session.commit()
+        assert hit is False
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.manually_disabled is True
+        assert row.last_reset_on == date(2026, 1, 1)
+
+    async def test_set_manually_disabled_keeps_streaks_untouched(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.upsert_availability(
+            provider_id="custom-2",
+            media_type="video",
+            quota_streak=1,
+            network_streak=2,
+            rate_limit_streak=3,
+            last_reset_on=None,
+        )
+        await db_session.commit()
+
+        assert (
+            await repo.set_manually_disabled(
+                provider_id="custom-2", media_type="video", disabled=True, today=date(2026, 1, 1)
+            )
+            is True
+        )
+        await db_session.commit()
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.manually_disabled is True
+        assert (row.quota_streak, row.network_streak, row.rate_limit_streak) == (1, 2, 3)
+
+    async def test_clear_availability_reenables_manually_disabled(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.set_manually_disabled(
+            provider_id="custom-2", media_type="video", disabled=True, today=date(2026, 1, 1)
+        )
+        await db_session.commit()
+
+        assert await repo.clear_availability(provider_id="custom-2", media_type="video") is True
+        await db_session.commit()
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.manually_disabled is False
+
+    async def test_reset_clears_manually_disabled_next_day(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.set_manually_disabled(
+            provider_id="custom-2", media_type="video", disabled=True, today=date(2025, 12, 31)
+        )
+        await db_session.commit()
+
+        changed = await repo.reset_availability_before(media_type="video", today=date(2026, 1, 1))
+        await db_session.commit()
+        assert changed == 1
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.manually_disabled is False
+
+    async def test_reset_keeps_same_day_manual_disable(self, db_session):
+        repo = SourcePoolRepository(db_session)
+        await repo.set_manually_disabled(
+            provider_id="custom-2", media_type="video", disabled=True, today=date(2026, 1, 1)
+        )
+        await db_session.commit()
+
+        changed = await repo.reset_availability_before(media_type="video", today=date(2026, 1, 1))
+        await db_session.commit()
+        assert changed == 0
+        row = await repo.get_availability(provider_id="custom-2", media_type="video")
+        assert row is not None
+        assert row.manually_disabled is True
+
 
 @pytest.mark.asyncio
 class TestPoolTaskMonitor:

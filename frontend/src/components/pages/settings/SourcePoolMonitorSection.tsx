@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, ChevronRight, Loader2, RefreshCw, RotateCcw } from "lucide-react";
+import { ChevronLeft, ChevronRight, Loader2, Power, RefreshCw, RotateCcw } from "lucide-react";
 
 import { API } from "@/api";
 import { Badge } from "@/components/ui/badge";
@@ -57,6 +57,7 @@ export function SourcePoolMonitorSection() {
   const [customProviders, setCustomProviders] = useState<CustomProviderInfo[]>([]);
   const [availability, setAvailability] = useState<Record<number, PoolMemberAvailability[]>>({});
   const [resetting, setResetting] = useState<string | null>(null);
+  const [disabling, setDisabling] = useState<string | null>(null);
   const { providerNames, modelNames } = useDisplayNames(providers, customProviders, null, null);
 
   const load = useCallback(async () => {
@@ -127,6 +128,23 @@ export function SourcePoolMonitorSection() {
     [],
   );
 
+  const handleDisable = useCallback(
+    async (poolId: number, providerId: string) => {
+      const key = `${poolId}:${providerId}`;
+      setDisabling(key);
+      try {
+        await API.disableSourcePoolMemberAvailability(poolId, providerId);
+        const rows = await API.getSourcePoolAvailability(poolId);
+        setAvailability((prev) => ({ ...prev, [poolId]: rows }));
+      } catch (err) {
+        setError(errMsg(err));
+      } finally {
+        setDisabling(null);
+      }
+    },
+    [],
+  );
+
   const from = total === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const to = Math.min(page * PAGE_SIZE, total);
   const hasPrev = page > 1;
@@ -140,6 +158,8 @@ export function SourcePoolMonitorSection() {
         return t("source_pool_availability_reason_rate_limit");
       case "network":
         return t("source_pool_availability_reason_network");
+      case "manual":
+        return t("source_pool_availability_reason_manual");
       default:
         return "—";
     }
@@ -239,15 +259,27 @@ export function SourcePoolMonitorSection() {
                               <span className="text-xs text-muted-foreground">{reasonLabel(row.unavailable_reason)}</span>
                             </TableCell>
                             <TableCell>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={row.available || resetting === key}
-                                onClick={() => void handleReset(pool.id, row.provider_id)}
-                              >
-                                <RotateCcw aria-hidden />
-                                {t("source_pool_availability_reset")}
-                              </Button>
+                              {row.available ? (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={disabling === key || resetting === key}
+                                  onClick={() => void handleDisable(pool.id, row.provider_id)}
+                                >
+                                  <Power aria-hidden />
+                                  {t("source_pool_availability_disable")}
+                                </Button>
+                              ) : (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={resetting === key || disabling === key}
+                                  onClick={() => void handleReset(pool.id, row.provider_id)}
+                                >
+                                  <RotateCcw aria-hidden />
+                                  {t("source_pool_availability_reset")}
+                                </Button>
+                              )}
                             </TableCell>
                           </TableRow>
                         );

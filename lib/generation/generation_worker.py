@@ -651,6 +651,7 @@ class GenerationWorker:
                     network_streak=row.network_streak,
                     rate_limit_streak=row.rate_limit_streak,
                     duration_limit_seconds=row.duration_limit_seconds,
+                    manually_disabled=row.manually_disabled,
                 )
                 for row in availability_rows
             },

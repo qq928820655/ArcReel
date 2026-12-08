@@ -169,7 +169,12 @@ import type {
   PresentationResourceType,
 } from "@/types/presentation";
 import type { Asset, AssetType, AssetCreatePayload, AssetListPage, AssetUpdatePayload } from "@/types/asset";
-import type { AgentMemoryOverview, AgentMemoryScope } from "@/types/agent-memory";
+import type {
+  AgentMemoryOverview,
+  AgentMemoryScope,
+  MemoryImportConflictPolicy,
+  MemoryImportResult,
+} from "@/types/agent-memory";
 import type {
   DeletedProjectListing,
   FileViewListing,
@@ -709,10 +714,21 @@ class API {
     });
   }
 
+  /** 手动「今日停用」某成员：当天不再分配，次日零点自动恢复。 */
+  static async disableSourcePoolMemberAvailability(
+    id: number,
+    providerId: string,
+  ): Promise<{ disabled: boolean }> {
+    return this.request(`/system/source-pools/${id}/availability/${encodeURIComponent(providerId)}/disable`, {
+      method: "POST",
+    });
+  }
+
   // ==================== 项目管理 ====================
 
   static async listProjects(options: { signal?: AbortSignal } = {}): Promise<{ projects: ProjectSummary[] }> {
-    return this.request("/projects", { signal: options.signal });
+    // 列表要为每个项目预加载剧本以算封面与状态，项目多或单项目很大时会超过默认 20 秒；走慢通道避免误判超时。
+    return this.requestSlow("/projects", { signal: options.signal });
   }
 
   static async createProject(
@@ -879,6 +895,28 @@ class API {
 
   static async clearAgentMemory(scope: AgentMemoryScope): Promise<{ cleared: boolean }> {
     return this.request(`${agentMemoryBase(scope)}/clear`, { method: "POST" });
+  }
+
+  /** 把用户记忆导出成 ZIP；鉴权接口，取 Blob 后由调用方触发浏览器下载。 */
+  static async exportAgentMemory(): Promise<Blob> {
+    const url = "/agent/memory/export";
+    const response = await fetch(`${API_BASE}${url}`, withAuth(url));
+    await throwIfNotOk(response, i18n.t("errors:memory_export_failed"));
+    return response.blob();
+  }
+
+  /** 从 ZIP 导入用户记忆，按 conflictPolicy 处理同名文件，返回每个文件的落点。 */
+  static async importAgentMemory(
+    file: File,
+    conflictPolicy: MemoryImportConflictPolicy
+  ): Promise<MemoryImportResult> {
+    const formData = new FormData();
+    formData.append("file", file);
+    formData.append("conflict_policy", conflictPolicy);
+    const url = "/agent/memory/import";
+    const response = await fetch(`${API_BASE}${url}`, withAuth(url, { method: "POST", body: formData }));
+    await throwIfNotOk(response, i18n.t("errors:memory_import_failed"));
+    return response.json() as Promise<MemoryImportResult>;
   }
 
   static async deleteProject(name: string): Promise<SuccessResponse> {

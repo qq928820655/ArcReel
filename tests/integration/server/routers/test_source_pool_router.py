@@ -259,3 +259,33 @@ def test_reset_member_availability_clears_streaks(pool_app, db_factory):
 def test_availability_404_for_unknown_pool(pool_app):
     resp = pool_app.get("/api/v1/system/source-pools/99999/availability")
     assert resp.status_code == 404
+
+
+def test_disable_member_availability_marks_manual(pool_app, db_factory):
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    pool_id = created["id"]
+
+    resp = pool_app.post(f"/api/v1/system/source-pools/{pool_id}/availability/{VEO[0]}/disable")
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"disabled": True}
+
+    rows = pool_app.get(f"/api/v1/system/source-pools/{pool_id}/availability").json()
+    row = rows[0]
+    assert row["available"] is False
+    assert row["manually_disabled"] is True
+    assert row["unavailable_reason"] == "manual"
+
+
+def test_reset_reenables_manually_disabled_member(pool_app):
+    created = pool_app.post("/api/v1/system/source-pools", json=_pool_body()).json()
+    pool_id = created["id"]
+
+    pool_app.post(f"/api/v1/system/source-pools/{pool_id}/availability/{VEO[0]}/disable")
+    resp = pool_app.post(f"/api/v1/system/source-pools/{pool_id}/availability/{VEO[0]}/reset")
+    assert resp.status_code == 200, resp.text
+
+    rows = pool_app.get(f"/api/v1/system/source-pools/{pool_id}/availability").json()
+    row = rows[0]
+    assert row["available"] is True
+    assert row["manually_disabled"] is False
+    assert row["unavailable_reason"] is None

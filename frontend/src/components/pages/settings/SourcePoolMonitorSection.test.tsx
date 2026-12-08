@@ -102,6 +102,7 @@ describe("SourcePoolMonitorSection", () => {
         rate_limit_streak: 3,
         available: false,
         unavailable_reason: "rate_limit" as const,
+        manually_disabled: false,
       },
     ];
     vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue(availability as never);
@@ -121,5 +122,45 @@ describe("SourcePoolMonitorSection", () => {
 
     await waitFor(() => expect(reset).toHaveBeenCalledWith(1, "custom-5"));
     await waitFor(() => expect(screen.getByText("可用")).toBeInTheDocument());
+  });
+
+  it("可手动今日停用可用成员，停用后按钮变为恢复", async () => {
+    stubCommon();
+    vi.spyOn(API, "listSourcePoolTasks").mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 50,
+    } as never);
+    const availability = [
+      {
+        provider_id: "custom-5",
+        quota_streak: 0,
+        network_streak: 0,
+        rate_limit_streak: 0,
+        available: true,
+        unavailable_reason: null,
+        manually_disabled: false,
+      },
+    ];
+    vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue(availability as never);
+    const disable = vi
+      .spyOn(API, "disableSourcePoolMemberAvailability")
+      .mockResolvedValue({ disabled: true } as never);
+
+    render(<SourcePoolMonitorSection />);
+
+    await waitFor(() => expect(screen.getByText("custom-5")).toBeInTheDocument());
+    expect(screen.getByText("可用")).toBeInTheDocument();
+
+    // 停用后接口把该成员置为手动不可用，按钮变为「恢复」
+    vi.spyOn(API, "getSourcePoolAvailability").mockResolvedValue([
+      { ...availability[0], available: false, unavailable_reason: "manual", manually_disabled: true },
+    ] as never);
+    screen.getByRole("button", { name: /今日停用/ }).click();
+
+    await waitFor(() => expect(disable).toHaveBeenCalledWith(1, "custom-5"));
+    await waitFor(() => expect(screen.getByText("手动停用")).toBeInTheDocument());
+    expect(screen.getByRole("button", { name: /恢复/ })).toBeInTheDocument();
   });
 });

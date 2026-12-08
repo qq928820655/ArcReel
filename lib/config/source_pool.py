@@ -73,9 +73,11 @@ class MemberAvailability:
     network_streak: int = 0
     rate_limit_streak: int = 0
     duration_limit_seconds: int | None = None
+    # 手动「今日停用」：用户亲手把该源标为当天不再分配，与 streak 达阈值同效，北京零点重置时清除。
+    manually_disabled: bool = False
 
 
-def is_member_duration_limited(availability: "MemberAvailability", request_seconds: int | None) -> bool:
+def is_member_duration_limited(availability: MemberAvailability, request_seconds: int | None) -> bool:
     """该成员是否因分时长额度不能承接这一时长的任务。
 
     ``request_seconds`` 为 ``None``（非视频或时长未知）时不按时长过滤；成员有上限且任务时长
@@ -131,12 +133,14 @@ def is_member_unavailable(
     quota_streak: int,
     network_streak: int,
     rate_limit_streak: int = 0,
+    manually_disabled: bool = False,
     network_threshold: int = NETWORK_STREAK_THRESHOLD,
     rate_limit_threshold: int = RATE_LIMIT_STREAK_THRESHOLD,
 ) -> bool:
-    """成员是否当天不可用：任一 streak 达到各自阈值。"""
+    """成员是否当天不可用：手动停用，或任一 streak 达到各自阈值。"""
     return (
-        quota_streak >= QUOTA_STREAK_THRESHOLD
+        manually_disabled
+        or quota_streak >= QUOTA_STREAK_THRESHOLD
         or network_streak >= network_threshold
         or rate_limit_streak >= rate_limit_threshold
     )
@@ -169,6 +173,7 @@ def pick_member(
             quota_streak=state.quota_streak,
             network_streak=state.network_streak,
             rate_limit_streak=state.rate_limit_streak,
+            manually_disabled=state.manually_disabled,
             network_threshold=network_threshold,
             rate_limit_threshold=rate_limit_threshold,
         ):
@@ -209,6 +214,7 @@ def has_any_available_member(
             quota_streak=state.quota_streak,
             network_streak=state.network_streak,
             rate_limit_streak=state.rate_limit_streak,
+            manually_disabled=state.manually_disabled,
             network_threshold=network_threshold,
             rate_limit_threshold=rate_limit_threshold,
         ):

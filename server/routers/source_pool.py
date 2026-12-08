@@ -336,6 +336,8 @@ class PoolMemberAvailabilityView(BaseModel):
     rate_limit_streak: int
     available: bool
     unavailable_reason: str | None = None
+    # 是否被用户手动「今日停用」。与自动检测的不可用并列，前端据此显示不同的操作（恢复）。
+    manually_disabled: bool = False
 
 
 def _availability_reason(quota_streak: int, network_streak: int, rate_limit_streak: int) -> str | None:
@@ -374,14 +376,21 @@ async def get_pool_availability(
         quota = row.quota_streak if row is not None else 0
         network = row.network_streak if row is not None else 0
         rate = row.rate_limit_streak if row is not None else 0
+        manual = row.manually_disabled if row is not None else False
         views.append(
             PoolMemberAvailabilityView(
                 provider_id=member.provider_id,
                 quota_streak=quota,
                 network_streak=network,
                 rate_limit_streak=rate,
-                available=not is_member_unavailable(quota_streak=quota, network_streak=network, rate_limit_streak=rate),
-                unavailable_reason=_availability_reason(quota, network, rate),
+                available=not is_member_unavailable(
+                    quota_streak=quota,
+                    network_streak=network,
+                    rate_limit_streak=rate,
+                    manually_disabled=manual,
+                ),
+                unavailable_reason="manual" if manual else _availability_reason(quota, network, rate),
+                manually_disabled=manual,
             )
         )
     return views
@@ -404,6 +413,32 @@ async def reset_pool_member_availability(
     await session.commit()
     await _reload_worker_pools(request)
     return {"reset": cleared}
+
+
+@router.post("/system/source-pools/{pool_id}/availability/{provider_id}/disable")
+async def disable_pool_member_availability(
+    pool_id: int,
+    provider_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_async_session),
+) -> dict[str, bool]:
+    """手动「今日停用」某成员：自动检测未达阈值、但用户发现实际限流时，亲手把它标为当天不再分配。
+
+    与每日重置同一套当天语义——北京零点自动清除标记，次日恢复分配；也可随时点「恢复」提前解禁。
+    停用后 reload worker 内存池表，下一次分配立即跳过它。
+    """
+    from lib.config.source_priority import beijing_today
+
+    repo = SourcePoolRepository(session)
+    pool = await repo.get_pool(pool_id)
+    if pool is None:
+        raise NotFoundError("source_pool_not_found", pool_id=pool_id)
+    await repo.set_manually_disabled(
+        provider_id=provider_id, media_type="video", disabled=True, today=beijing_today()
+    )
+    await session.commit()
+    await _reload_worker_pools(request)
+    return {"disabled": True}
 
 
 def _pool_task_view(item: dict) -> PoolTaskView:
