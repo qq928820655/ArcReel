@@ -824,3 +824,68 @@ def test_a_legacy_image_version_becomes_a_stable_content_version_once_referenced
     assert again == content_version
     assert vm.versions_file.read_bytes() == unchanged
     assert _record(vm, "characters", "Alice", v1)["content_version_id"] == content_version.id
+
+
+class TestParsedVersionsCache:
+    """只读路径的进程级解析缓存：命中复用、文件改写后失效、写路径不受污染。"""
+
+    def _make_project(self, tmp_path):
+        project = tmp_path / "demo"
+        (project / "versions").mkdir(parents=True)
+        versions_file = project / "versions" / "versions.json"
+        versions_file.write_text(
+            json.dumps({"videos": {"A": {"current_version": 1, "versions": [{"version": 1, "file": "x.mp4"}]}}}),
+            encoding="utf-8",
+        )
+        return project, versions_file
+
+    def test_readonly_reads_are_cached_across_instances(self, tmp_path):
+        from lib.artifacts.version_manager import _PARSED_VERSIONS_CACHE, reset_parsed_versions_cache_for_tests
+
+        reset_parsed_versions_cache_for_tests()
+        project, _ = self._make_project(tmp_path)
+
+        # 第一个实例解析并缓存
+        assert VersionManager(project).get_versions("videos", "A")["current_version"] == 1
+        # 第二个实例命中缓存：返回相同的解析对象
+        first = VersionManager(project)._load_versions_readonly()
+        second = VersionManager(project)._load_versions_readonly()
+        assert first is second
+
+    def test_cache_invalidated_when_file_rewritten(self, tmp_path):
+        from lib.artifacts.version_manager import reset_parsed_versions_cache_for_tests
+
+        reset_parsed_versions_cache_for_tests()
+        project, versions_file = self._make_project(tmp_path)
+        vm = VersionManager(project)
+
+        assert vm.get_versions("videos", "A")["current_version"] == 1
+        # 生产写入走原子替换（临时文件 + rename，inode 必变），这里同样用替换模拟
+        tmp_file = versions_file.with_suffix(".tmp")
+        tmp_file.write_text(
+            json.dumps({"videos": {"A": {"current_version": 2, "versions": [{"version": 2, "file": "y.mp4"}]}}}),
+            encoding="utf-8",
+        )
+        tmp_file.replace(versions_file)
+        # 文件身份变化（inode 变），缓存失效，读到新内容
+        assert vm.get_versions("videos", "A")["current_version"] == 2
+
+    def test_write_path_does_not_mutate_cached_object(self, tmp_path):
+        """写路径重新解析、原地修改的是独立对象，不污染只读缓存。"""
+        from lib.artifacts.version_manager import reset_parsed_versions_cache_for_tests
+
+        reset_parsed_versions_cache_for_tests()
+        project, _ = self._make_project(tmp_path)
+        vm = VersionManager(project)
+
+        cached_before = vm._load_versions_readonly()
+        assert "B" not in cached_before.get("videos", {})
+
+        current = project / "videos" / "B.mp4"
+        current.parent.mkdir(parents=True, exist_ok=True)
+        current.write_bytes(b"v1")
+        vm.add_version("videos", "B", "p1", source_file=current)
+
+        # 只读缓存对象仍是旧的（写路径没改它）；重新只读读到的是新文件内容
+        assert "B" not in cached_before.get("videos", {})
+        assert vm.get_versions("videos", "B")["current_version"] == 1

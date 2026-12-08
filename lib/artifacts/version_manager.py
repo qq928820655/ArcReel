@@ -12,6 +12,7 @@ import shutil
 import sys
 import tempfile
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -58,6 +59,57 @@ if TYPE_CHECKING:
 
 _LOCKS_GUARD = threading.Lock()
 _LOCKS_BY_VERSIONS_FILE: dict[str, threading.RLock] = {}
+
+
+class _ParsedVersionsCache:
+    """``versions/versions.json`` 的只读解析结果进程级缓存。
+
+    ``versions.json`` 可达十几 MB，``json.load`` 一次要数百毫秒；呈现、剪辑时间线等热路径会按单元
+    反复读同一份文件，全量解析叠加锁内串行会把单个请求拖到上百秒。这里按文件身份（设备、inode、
+    大小、纳秒 mtime）缓存解析结果：文件未变直接复用，被原子改写/替换后身份变化自然失效。
+
+    只服务于**只读**调用（``get_versions`` / ``get_current_version``）：写路径会原地修改解析出的
+    字典再落盘，若复用缓存对象会污染它，故写路径不走这里、始终重新解析。
+    """
+
+    def __init__(self, limit: int = 8) -> None:
+        self._limit = limit
+        self._guard = threading.Lock()
+        self._entries: OrderedDict[str, tuple[tuple[int, int, int, int, int], dict]] = OrderedDict()
+
+    @staticmethod
+    def _identity(stat: os.stat_result) -> tuple[int, int, int, int, int]:
+        # dev+ino 区分「换文件」（atomic_write 的 rename），size+mtime_ns+ctime_ns 区分「改写」。
+        # 生产写入经 atomic_write_json（临时文件 + rename），inode 必变；同 inode 原地改写且落在
+        # 同一时间戳粒度内的极端情形由调用方保证不出现（写路径不走本缓存）。
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def get(self, key: str, identity: tuple[int, int, int, int, int]) -> dict | None:
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None or entry[0] != identity:
+                return None
+            self._entries.move_to_end(key)
+            return entry[1]
+
+    def put(self, key: str, identity: tuple[int, int, int, int, int], parsed: dict) -> None:
+        with self._guard:
+            self._entries[key] = (identity, parsed)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._limit:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._guard:
+            self._entries.clear()
+
+
+_PARSED_VERSIONS_CACHE = _ParsedVersionsCache()
+
+
+def reset_parsed_versions_cache_for_tests() -> None:
+    """测试用：清空解析缓存，避免用例间共享解析结果。"""
+    _PARSED_VERSIONS_CACHE.clear()
 _PREVIOUS_CURRENT_VERSION = "_previous_current_version"
 MANUAL_UPLOAD_VERSION_SOURCE = "manual_upload"
 # 版本记录里该版本输出（即版本快照）的裸 sha256 hexdigest；内容版本的摘要，见 ``lib.material.storage``。
@@ -364,12 +416,38 @@ class VersionManager:
         return self.resolve_snapshot_path(self.project_path, resource_type, record.get("file"))
 
     def _load_versions(self) -> dict:
-        """加载版本元数据"""
+        """加载版本元数据（每次都重新解析）。
+
+        写路径会原地修改返回的字典再落盘，因此这里刻意不共享缓存；只读路径用
+        :meth:`_load_versions_readonly`。
+        """
         if not self.versions_file.exists():
             return {rt: {} for rt in self.RESOURCE_TYPES}
 
         with open(self.versions_file, encoding="utf-8") as f:
             return json.load(f)
+
+    def _load_versions_readonly(self) -> Mapping[str, Any]:
+        """加载版本元数据（只读，走进程级缓存）。
+
+        十几 MB 的 ``versions.json`` 每次 ``json.load`` 要数百毫秒，热路径按单元反复读会叠加成
+        上百秒。按文件身份缓存解析结果：文件未变直接复用，被原子改写/替换后身份变化自然失效。
+        调用方**只读**返回结构（``get_versions`` 对每条记录 ``copy`` 后再附加字段，不改底层），
+        不得原地修改，写路径一律用 :meth:`_load_versions`。
+        """
+        try:
+            stat = self.versions_file.stat()
+        except FileNotFoundError:
+            return {rt: {} for rt in self.RESOURCE_TYPES}
+        identity = _ParsedVersionsCache._identity(stat)
+        key = str(self.versions_file)
+        cached = _PARSED_VERSIONS_CACHE.get(key, identity)
+        if cached is not None:
+            return cached
+        with open(self.versions_file, encoding="utf-8") as f:
+            parsed = json.load(f)
+        _PARSED_VERSIONS_CACHE.put(key, identity, parsed)
+        return parsed
 
     def _save_versions(self, data: dict) -> None:
         """保存版本元数据"""
@@ -399,7 +477,7 @@ class VersionManager:
             raise BadRequestError("unsupported_resource_type", resource_type=resource_type)
 
         with self._lock:
-            data = self._load_versions()
+            data = self._load_versions_readonly()
             resource_data = data.get(resource_type, {}).get(resource_id)
 
             if not resource_data:
