@@ -279,7 +279,7 @@ class _VersionFileIdentity:
     不会把旧解析当作新内容返回。``st_ino`` 为 0（部分平台无 inode）时不缓存。
     """
 
-    __slots__ = ("device", "inode", "size", "modified_ns", "changed_ns")
+    __slots__ = ("changed_ns", "device", "inode", "modified_ns", "size")
 
     def __init__(self, file_stat: os.stat_result) -> None:
         self.device = file_stat.st_dev
@@ -289,7 +289,7 @@ class _VersionFileIdentity:
         self.changed_ns = file_stat.st_ctime_ns if os.name == "posix" else 0
 
     @classmethod
-    def of(cls, file_stat: os.stat_result | None) -> "_VersionFileIdentity | None":
+    def of(cls, file_stat: os.stat_result | None) -> _VersionFileIdentity | None:
         if file_stat is None or not file_stat.st_ino:
             return None
         return cls(file_stat)
@@ -2000,8 +2000,11 @@ class TargetStatePlanner:
             if cached is not None:
                 cached_raw, cached_parsed = cached
                 if self._pending_source(relative) == relative:
+                    # 同一 resolver 内各集 planner 共享一份字节：首个 planner 真正读盘后
+                    # 存进共享槽，其余命中时直接复用，避免十几 MB 的版本历史被逐集重复读取。
+                    path = self.project_dir.joinpath(*Path(observation.artifact_path).parts)
                     try:
-                        current_raw = self.project_dir.joinpath(*Path(observation.artifact_path).parts).read_bytes()
+                        current_raw = self._shared_versions.raw(path.read_bytes)
                     except OSError:
                         current_raw = None
                     if current_raw == cached_raw:

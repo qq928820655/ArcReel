@@ -61,9 +61,9 @@ from lib.script.reference_video.request_projection import (
     ReferenceUnitRequestProjector,
     ResolvedReferenceAsset,
     configured_reference_request_facts,
+    derive_unit_references,
     hydrate_unit_references,
     resolve_reference_assets,
-    unit_reference_declarations,
 )
 from lib.script.script_editor import ScriptEditError
 from lib.script.script_models import get_generated_assets
@@ -976,24 +976,33 @@ class CostEstimationService:
                     hydrations.append(hydration)
                     continue
                 try:
+                    # 正文派生一次，候选展开与水合共用，避免逐单元重复解析台词与提及。
+                    catalog = expansion.catalog if expansion is not None else None
+                    declared, unregistered = derive_unit_references(project, unit, catalog=catalog)
                     if self._project_path is None or expansion is None:
                         resolved_assets: Sequence[ResolvedReferenceAsset] = [
                             ResolvedReferenceAsset(
                                 path=Path(f"{reference.type}/{reference.name}.png"),
                                 reference=reference,
                             )
-                            for reference in unit_reference_declarations(project, unit)
+                            for reference in declared
                         ]
                     else:
                         resolved_assets = resolve_reference_assets(
-                            project, self._project_path, unit, expansion=expansion
+                            project,
+                            self._project_path,
+                            unit,
+                            expansion=expansion,
+                            declared=declared,
                         )
                     hydration = hydrate_unit_references(
                         project,
                         unit,
                         resolved_assets,
                         availability,
-                        catalog=expansion.catalog if expansion is not None else None,
+                        catalog=catalog,
+                        declared=declared,
+                        unregistered=unregistered,
                     )
                 except (ValueError, TypeError):
                     logger.warning("费用估算跳过时长非法的 unit %s", unit_id, exc_info=True)

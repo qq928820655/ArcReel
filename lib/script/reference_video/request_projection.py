@@ -326,15 +326,23 @@ def hydrate_unit_references(
     availability: ReferenceAssetAvailability,
     *,
     catalog: ReferenceCatalog | None = None,
+    declared: Sequence[ReferenceResource] | None = None,
+    unregistered: Sequence[str] | None = None,
 ) -> ReferenceUnitHydration:
     """把单元正文的声明引用水合成可用参考图，并据此定桶。
 
     ``catalog`` 是调用方已从同一份 ``project`` 构造的引用目录，批量水合时传入以免逐单元重建。
+
+    调用方已派生过本单元的声明引用（如候选展开也读同一份正文）时传入 ``declared`` /
+    ``unregistered``，省掉一次正文解析——正文解析是整批估算里随单元数增长的主要 CPU 开销。
     """
 
     if catalog is None:
         catalog = build_reference_catalog(project)
-    references, unregistered = derive_references_from_text(_unit_text(unit), project, catalog=catalog)
+    if declared is None or unregistered is None:
+        references, unregistered = derive_references_from_text(_unit_text(unit), project, catalog=catalog)
+    else:
+        references = declared
     canonical = tuple(references)
     declared_generation_type: VideoGenerationType = "r2v" if canonical else "i2v"
     hydration = hydrate_reference_assets(canonical, resolved_assets, availability)
@@ -464,6 +472,20 @@ def unit_reference_declarations(
 
     references, _missing = derive_references_from_text(_unit_text(unit), project, catalog=catalog)
     return tuple(references)
+
+
+def derive_unit_references(
+    project: dict, unit: dict, *, catalog: ReferenceCatalog | None = None
+) -> tuple[tuple[ReferenceResource, ...], tuple[str, ...]]:
+    """视频单元正文 → ``(声明引用, 未登记名字)``，一次派生同时供候选展开与水合复用。
+
+    候选展开（:func:`resolve_reference_assets`）与水合（:func:`hydrate_unit_references`）
+    都读同一份正文。整批估算逐单元处理时若各派生一次，正文解析（含台词切分与提及扫描）
+    会翻倍；本函数让调用方派生一次，把结果分别以 ``declared`` / ``unregistered`` 传入。
+    """
+
+    references, unregistered = derive_references_from_text(_unit_text(unit), project, catalog=catalog)
+    return tuple(references), tuple(unregistered)
 
 
 def unit_reference_admission(project: dict, unit: dict) -> ReferenceAdmission:
