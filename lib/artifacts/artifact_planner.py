@@ -37,7 +37,7 @@ from lib.artifacts.artifact_provenance import (
     build_script_plan_basis,
     decode_script_plan_source,
 )
-from lib.artifacts.artifact_version_provenance import parse_typed_media_version_target
+from lib.artifacts.artifact_version_provenance import TypedMediaVersionTarget, parse_typed_media_version_target
 from lib.artifacts.generation_input import (
     ImageGenerationInput,
     InputRefused,
@@ -67,6 +67,7 @@ from lib.edit_timeline.bgm import bgm_ids
 from lib.edit_timeline.model import BgmClip
 from lib.episode.episode_paths import episode_source_relpath
 from lib.episode.episode_sources import SOURCE_ORIGIN_FIELD, SourceOrigin, episode_entry, episode_source_origin
+from lib.infra.content_digest import prefixed_sha256_file
 from lib.jianying_draft.basis import (
     DraftNarration,
     DraftUnitBasis,
@@ -92,6 +93,7 @@ from lib.project.project_schema import (
 )
 from lib.project.resource_paths import CHARACTER_DERIVATIVE_RESOURCE_TYPE, resource_relative_path
 from lib.references.reference_admission import SHEET_MISSING_CODE
+from lib.references.reference_catalog import ReferenceCatalog, build_reference_catalog
 from lib.script import script_review
 from lib.script.grid.layout import grid_aspect_ratio_for
 from lib.script.grid.models import GridGeneration
@@ -108,6 +110,7 @@ from lib.speech.speech_artifact_provenance import (
     media_content_digest,
 )
 from lib.speech.speech_composition import (
+    SpeechAdmission,
     SpeechComposition,
     SpeechFieldLocation,
     SpeechInputUtterance,
@@ -394,6 +397,8 @@ class TargetStatePlanner:
         #: Request-scoped inspections shared with the currency resolver that owns this planner: the
         #: resolver's admission and the media proof open each formal file once.  ``None`` outside a resolver.
         self.shared_observations = shared_observations
+        #: 规划期内同一路径的在场判定只查一次：媒体登记与呈现证明会对同一正式文件与快照各查一遍。
+        self._observations: dict[str, ArtifactObservation] = {} if shared_observations is None else shared_observations
         if episode_scope is not None and (type(episode_scope) is not int or episode_scope < 1):
             raise ValueError("episode scope must be a positive integer or null")
         self.episode_scope = episode_scope
@@ -423,6 +428,13 @@ class TargetStatePlanner:
         self.skipped: list[MigrationSkippedArtifact] = []
         self._versions: Mapping[str, Any] | None = None
         self._shared_versions = shared_versions or SharedVersionMetadata()
+        # 一次规划内共享的引用目录与发声准入：同一项目与单元被媒体登记、呈现证明两处各算一遍，
+        # 这里按需构造一次复用，省掉重复的资产表归一化与正文解析。
+        self._reference_catalog: ReferenceCatalog | None = None
+        self._speech_admissions: dict[tuple[int, str, str], SpeechAdmission] = {}
+        # 版本记录 → 已校验目标的进程内单次规划缓存：媒体登记与呈现证明对同一条记录各校验一遍，
+        # 每次都要重算规范 JSON 摘要，这里按记录对象身份复用结论（记录对象在规划期只读）。
+        self._typed_media_targets: dict[int, tuple[str, Mapping[str, Any], TypedMediaVersionTarget]] = {}
         self._activation_mode = False
         self._planned: set[str] = set()
         #: 生成缺口记为缺席、照常投影（ADR 0098）；schema < 18 沿用缺口即投影不出的口径。
@@ -1268,7 +1280,7 @@ class TargetStatePlanner:
                 self.entries[key] = self._media_entry(artifact_path, basis.digest, uploaded)
                 return
         try:
-            target = parse_typed_media_version_target(resource_type, record)
+            target = self._typed_media_target(resource_type, record)
         except (TypeError, ValueError):
             # 旧版旁白音频的版本记录没有合成设置，依据无从补写：这一类给用户看（ADR 0098）。
             self._skip(
@@ -1301,6 +1313,12 @@ class TargetStatePlanner:
                     item=item,
                     skeleton_kind=episode.kind,
                     version_record=record,
+                    admission=self._speech_admission_for(
+                        episode=episode.episode,
+                        kind=episode.kind,
+                        resource_id=resource_id,
+                        item=item,
+                    ),
                 )
             else:
                 current_basis = build_current_video_artifact_basis(
@@ -1311,6 +1329,13 @@ class TargetStatePlanner:
                     resource_id=resource_id,
                     version_metadata=record,
                     legacy_audio_entries=self._legacy_audio_entries(),
+                    catalog=self._reference_catalog_for_plan(),
+                    admission=self._speech_admission_for(
+                        episode=episode.episode,
+                        kind=episode.kind,
+                        resource_id=resource_id,
+                        item=item,
+                    ),
                 )
         except (KeyError, OSError, TypeError, ValueError):
             self._skip(key, artifact_path, "current basis cannot be projected from the script")
@@ -1326,12 +1351,12 @@ class TargetStatePlanner:
     def _prove_media_snapshot(self, key: ArtifactKey, artifact_path: str, snapshot_rel: str) -> str | None:
         """激活与登记前的证明：正式文件与选中版本快照字节一致时返回其内容指纹；不成立时记账并返回 ``None``。"""
 
-        observation = self.adapter.inspect_artifact(artifact_path)
+        observation = self._observe(artifact_path)
         if observation.blocker is not None:
             # 当前媒体文件打不开：只有读不出才进「未能带入」，符号链接、非普通文件只记账。
             self._skip_blocked(key, artifact_path, observation.blocker)
             return None
-        snapshot_observation = self.adapter.inspect_artifact(snapshot_rel)
+        snapshot_observation = self._observe(snapshot_rel)
         if snapshot_observation.blocker is not None and snapshot_observation.blocker.code == "artifact_unreadable":
             # 选中版本的快照打不开，当前媒体无从对证：同样算读不出。
             self._skip(key, artifact_path, "selected version snapshot cannot be read", category="unreadable")
@@ -1387,8 +1412,7 @@ class TargetStatePlanner:
         # 完整比对同样经受约束的描述符读取。这次读到的是更新的观察：文件已删除或被换成符号链接时，
         # 所属解析器的末次比对据此判 MISSING 或 BLOCKED，不沿用准入时的观察。
         observation = self.adapter.inspect_artifact_content(artifact_path)
-        if self.shared_observations is not None:
-            self.shared_observations[artifact_path] = observation
+        self._observations[artifact_path] = observation
         return facts.digest if observation.content_digest == facts.digest else None
 
     def _media_entry(self, artifact_path: str, basis_digest: str, proven_digest: str) -> ArtifactManifestEntry:
@@ -1783,7 +1807,12 @@ class TargetStatePlanner:
 
         current_subtitle: ArtifactBasis | None = None
         current_presentation: ArtifactBasis | None = None
-        admission = admit_script_unit(episode.kind, item)
+        admission = self._speech_admission_for(
+            episode=episode.episode,
+            kind=episode.kind,
+            resource_id=resource_id,
+            item=item,
+        )
         if admission.allowed:
             try:
                 current = materialize_speech_presentation(
@@ -1875,7 +1904,7 @@ class TargetStatePlanner:
         ):
             return None
         try:
-            target = parse_typed_media_version_target(resource_type, record)
+            target = self._typed_media_target(resource_type, record)
             embedded_basis = ArtifactBasisDescriptor.from_dict(raw.get("basis"))
         except (TypeError, ValueError):
             return None
@@ -1890,9 +1919,11 @@ class TargetStatePlanner:
         if snapshot is None or (not unselected and artifact is None):
             return None
         try:
-            if artifact is not None and (snapshot.samefile(artifact) or snapshot.read_bytes() != artifact.read_bytes()):
-                return None
             content_digest = media_content_digest(snapshot)
+            if artifact is not None and (
+                snapshot.samefile(artifact) or prefixed_sha256_file(artifact) != content_digest
+            ):
+                return None
             evidence = SelectedMediaEvidence(
                 basis=embedded_basis,
                 content_digest=cast(str, raw.get("content_digest")),
@@ -1978,6 +2009,43 @@ class TargetStatePlanner:
             return None
         self.dependencies[path] = raw
         return cast(Mapping[str, Any], parsed)
+
+    def _reference_catalog_for_plan(self) -> ReferenceCatalog:
+        """一次规划内共享的引用目录：project.json 在规划期不变，目录只构造一次。"""
+
+        if self._reference_catalog is None:
+            self._reference_catalog = build_reference_catalog(self.project)
+        return self._reference_catalog
+
+    def _speech_admission_for(
+        self,
+        *,
+        episode: int,
+        kind: str,
+        resource_id: str,
+        item: Mapping[str, Any],
+    ) -> SpeechAdmission:
+        """一次规划内共享的发声准入：媒体登记与呈现证明按同一单元各算一遍时复用结论。"""
+
+        key = (episode, kind, resource_id)
+        admission = self._speech_admissions.get(key)
+        if admission is None:
+            admission = self._speech_admissions[key] = admit_script_unit(kind, item)
+        return admission
+
+    def _typed_media_target(
+        self,
+        resource_type: str,
+        record: Mapping[str, Any],
+    ) -> TypedMediaVersionTarget:
+        """同一条版本记录在一次规划内只校验一次（校验要重算规范 JSON 摘要）。"""
+
+        cached = self._typed_media_targets.get(id(record))
+        if cached is not None and cached[0] == resource_type and cached[1] is record:
+            return cached[2]
+        target = parse_typed_media_version_target(resource_type, record)
+        self._typed_media_targets[id(record)] = (resource_type, record, target)
+        return target
 
     def _load_versions(self) -> Mapping[str, Any]:
         if self._versions is not None:
@@ -2102,19 +2170,17 @@ class TargetStatePlanner:
             raise RuntimeError(f"artifact activation dependency changed during preflight: {path}")
 
     def _safe_present_path(self, relative_path: str) -> Path | None:
-        observation = self.adapter.inspect_artifact(relative_path)
+        observation = self._observe(relative_path)
         if observation.blocker is not None or not observation.present:
             return None
         return self.project_dir.joinpath(*Path(observation.artifact_path).parts)
 
     def _observe(self, relative_path: str) -> ArtifactObservation:
-        """Inspect a formal path, through the owning resolver's request-scoped inspections when there is one."""
+        """Inspect a formal path once per plan, through the owning resolver's shared inspections when there is one."""
 
-        if self.shared_observations is None:
-            return self.adapter.inspect_artifact(relative_path)
-        observation = self.shared_observations.get(relative_path)
+        observation = self._observations.get(relative_path)
         if observation is None:
-            observation = self.shared_observations[relative_path] = self.adapter.inspect_artifact(relative_path)
+            observation = self._observations[relative_path] = self.adapter.inspect_artifact(relative_path)
         return observation
 
     def _read_required_control_file(self, relative_path: str, label: str) -> bytes:

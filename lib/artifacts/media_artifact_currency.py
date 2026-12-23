@@ -40,6 +40,7 @@ from lib.project.project_manager import ProjectManager, resolve_episode_script_b
 from lib.project.project_schema import parse_project_schema_version
 from lib.project.resource_paths import resource_relative_path
 from lib.references.reference_admission import SHEET_MISSING_CODE
+from lib.references.reference_catalog import ReferenceCatalog
 from lib.script.reference_video.duration_slots import resolve_duration_slot
 from lib.script.reference_video.prompt_render import resolve_reference_audio_paths
 from lib.script.reference_video.request_projection import (
@@ -65,7 +66,7 @@ from lib.speech.speech_artifact_provenance import (
     build_video_speech_basis,
     project_character_voice_evidence,
 )
-from lib.speech.speech_composition import SpeechPreparation, admit_script_unit
+from lib.speech.speech_composition import SpeechAdmission, SpeechPreparation, admit_script_unit
 
 #: 视频依据里缺席项的缺口码，沿用视频生成入口拒绝时的同一码。
 STORYBOARD_UNAVAILABLE_CODE = "generate_storyboard_first"
@@ -80,10 +81,12 @@ def build_current_audio_artifact_basis(
     item: Mapping[str, Any],
     skeleton_kind: str,
     version_record: Mapping[str, Any],
+    admission: SpeechAdmission | None = None,
 ) -> ArtifactBasisDescriptor | None:
     """Reproject current narration text through the project's current TTS settings.
 
     A current-schema project without a complete TTS snapshot has no current basis.
+    ``admission`` 是调用方已按同一份单元算过的发声准入结论，批量判定时传入以免重复解析正文。
     """
 
     try:
@@ -94,8 +97,10 @@ def build_current_audio_artifact_basis(
                 return None
         else:
             settings = parse_typed_audio_settings(version_record)
-        admission = admit_script_unit(skeleton_kind, item)
-        current = ArtifactBasisDescriptor.from_basis(build_narration_audio_basis(admission.preparation, settings))
+        resolved_admission = admit_script_unit(skeleton_kind, item) if admission is None else admission
+        current = ArtifactBasisDescriptor.from_basis(
+            build_narration_audio_basis(resolved_admission.preparation, settings)
+        )
     except (TypeError, ValueError):
         return None
     if target.basis.kind != current.kind:
@@ -149,6 +154,8 @@ def project_video_basis_components(
     resource_id: str,
     shape: VideoExecutionShape,
     record_gaps: bool = False,
+    catalog: ReferenceCatalog | None = None,
+    admission: SpeechAdmission | None = None,
 ) -> VideoBasisComponents:
     """Project the current script item through ``shape`` into the three video basis components.
 
@@ -159,15 +166,18 @@ def project_video_basis_components(
     ``record_gaps`` 打开时，生成缺口不阻止投影（``docs/adr/0098``）：发声准入不通过的单位投影出
     带发声归属的发声依据，待生成的视频提示词、不可用的分镜图或尾帧、缺图的参考资产与落不进档位
     的时长都在对应组件里记为缺席。输入完整时依据与关闭时逐字节相同。
+
+    ``catalog`` 是调用方已从同一份 ``project`` 构造的引用目录，批量投影时传入以免逐单元重建；
+    ``admission`` 是调用方已按同一份单元算过的发声准入结论，同理免掉重复解析正文。
     """
 
-    admission = admit_script_unit(skeleton_kind, item)
-    if not admission.allowed:
+    resolved_admission = admit_script_unit(skeleton_kind, item) if admission is None else admission
+    if not resolved_admission.allowed:
         if not record_gaps:
             raise ValueError("script unit is not admitted for speech composition")
-        speech = build_blocked_video_speech_basis(admission.preparation)
+        speech = build_blocked_video_speech_basis(resolved_admission.preparation)
     else:
-        speech = _admitted_speech_basis(project_path, project, admission.preparation, shape)
+        speech = _admitted_speech_basis(project_path, project, resolved_admission.preparation, shape)
 
     if resource_type == "videos":
         visual = _storyboard_visual_basis(
@@ -178,10 +188,10 @@ def project_video_basis_components(
             record_gaps=record_gaps,
         )
     elif resource_type == "reference_videos":
-        declared = unit_reference_declarations(project, item)
+        declared = unit_reference_declarations(project, item, catalog=catalog)
         # 同一份正文只解析一次：候选展开复用上面已派生的声明（此前两处各自解析，长项目
         # 时效判定在这一步多花近一倍时间）。
-        resolved = resolve_reference_assets(project, project_path, item, declared=declared)
+        resolved = resolve_reference_assets(project, project_path, item, declared=declared, catalog=catalog)
         hydration = hydrate_reference_assets(declared, resolved, FilesystemReferenceAssets(project_path))
         if hydration.missing and not record_gaps:
             raise ValueError("declared reference assets are missing")
@@ -318,8 +328,14 @@ def build_current_video_artifact_basis(
     resource_id: str,
     version_metadata: Mapping[str, Any],
     legacy_audio_entries: Mapping[ArtifactKey, ArtifactManifestEntry] | None = None,
+    catalog: ReferenceCatalog | None = None,
+    admission: SpeechAdmission | None = None,
 ) -> ArtifactBasisDescriptor | None:
-    """Rebuild current video inputs using only frozen execution dependency shape."""
+    """Rebuild current video inputs using only frozen execution dependency shape.
+
+    ``catalog`` / ``admission`` 由批量判定方从同一份项目与单元预先算好传入，免掉逐件重建引用
+    目录与重复解析正文；单独调用时不传，照旧就地构造。
+    """
 
     try:
         artifact_currency = VideoArtifactCurrencyFacts.from_dict(version_metadata.get("artifact_video_currency"))
@@ -360,6 +376,8 @@ def build_current_video_artifact_basis(
             resource_id=resource_id,
             shape=shape,
             record_gaps=project_basis_records_gaps(project),
+            catalog=catalog,
+            admission=admission,
         )
         if parse_project_schema_version(project) < 16:
             legacy_duration = _legacy_narrated_duration(

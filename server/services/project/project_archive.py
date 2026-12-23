@@ -15,6 +15,7 @@ import tempfile
 import threading
 import zipfile
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1620,23 +1621,29 @@ class ProjectArchiveService:
 
     def _copy_visible_tree(self, source_dir: Path, target_dir: Path) -> tuple[tuple[str, str], ...]:
         target_dir.mkdir(parents=True, exist_ok=True)
-        copied: list[tuple[str, str]] = []
+        # 每个槽位保持遍历顺序：目录项直接定稿，硬链接的媒体先占位、并行取完摘要后回填，
+        # 使返回值与 ``_visible_tree_signature`` 的逐项顺序一致。
+        slots: list[tuple[str, str] | None] = []
+        hardlinked: list[tuple[int, str, Path]] = []
         for current_path, relative_dir, filenames in self._iter_visible_tree(source_dir):
             destination_dir = target_dir / relative_dir
             destination_dir.mkdir(parents=True, exist_ok=True)
             if relative_dir != Path("."):
-                copied.append((f"{relative_dir.as_posix()}/", "directory"))
+                slots.append((f"{relative_dir.as_posix()}/", "directory"))
 
             for filename in filenames:
                 source_path = current_path / filename
                 destination_path = destination_dir / filename
                 destination_path.parent.mkdir(parents=True, exist_ok=True)
+                relative_file = (relative_dir / filename).as_posix()
                 # 大媒体在快照里用硬链接与源共享 inode：导出期只读不写，结构文件（json/文本）才可能被
                 # 修复与迁移就地改写，那些仍按字节复制，免得写穿源项目。链接失败（跨设备等）退回复制。
                 if self._may_hardlink_snapshot_member(source_path) and self._hardlink_or_none(
                     source_path, destination_path
                 ):
-                    hexdigest = sha256_file(source_path)
+                    # 硬链接的摘要读取放并行阶段：几千个媒体文件逐个哈希是快照复制的主要耗时。
+                    hardlinked.append((len(slots), relative_file, source_path))
+                    slots.append(None)
                 else:
                     with source_path.open("rb") as source, destination_path.open("wb") as destination:
 
@@ -1647,8 +1654,22 @@ class ProjectArchiveService:
 
                         hexdigest, _size, _content = digest_stream(_copy_chunk)
                     shutil.copystat(source_path, destination_path, follow_symlinks=False)
-                copied.append(((relative_dir / filename).as_posix(), hexdigest))
-        return tuple(copied)
+                    slots.append((relative_file, hexdigest))
+        if hardlinked:
+            digests = self._hash_hardlinked_snapshot_members([path for _i, _rel, path in hardlinked])
+            for (slot_index, relative_file, _path), hexdigest in zip(hardlinked, digests, strict=True):
+                slots[slot_index] = (relative_file, hexdigest)
+        return tuple(slot for slot in slots if slot is not None)
+
+    @staticmethod
+    def _hash_hardlinked_snapshot_members(paths: list[Path]) -> list[str]:
+        """并行给硬链接的快照成员取内容摘要，结果按传入顺序返回。"""
+
+        workers = min(len(paths), max(1, os.cpu_count() or 1))
+        if workers == 1:
+            return [sha256_file(path) for path in paths]
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="arcreel-snapshot-hash") as pool:
+            return list(pool.map(sha256_file, paths))
 
     @staticmethod
     def _may_hardlink_snapshot_member(path: Path) -> bool:

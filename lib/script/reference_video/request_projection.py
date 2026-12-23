@@ -442,8 +442,14 @@ class ReferenceExpansionCache:
     不缓存文件是否存在：那由可用性适配器回答。
     """
 
-    def __init__(self, project: dict, project_path: Path) -> None:
-        self.catalog = build_reference_catalog(project)
+    def __init__(
+        self,
+        project: dict,
+        project_path: Path,
+        *,
+        catalog: ReferenceCatalog | None = None,
+    ) -> None:
+        self.catalog = build_reference_catalog(project) if catalog is None else catalog
         self._project_path = project_path
         self._paths: dict[str, Path | None] = {}
 
@@ -516,6 +522,7 @@ def resolve_reference_assets(
     *,
     expansion: ReferenceExpansionCache | None = None,
     declared: Sequence[ReferenceResource] | None = None,
+    catalog: ReferenceCatalog | None = None,
 ) -> tuple[ResolvedReferenceAsset, ...]:
     """把正文派生的逻辑引用展开为图片候选，不把「路径已登记」误当成「文件存在」。
 
@@ -526,11 +533,12 @@ def resolve_reference_assets(
     派生引用统一产出 ``reference_asset_missing``。
 
     批量展开时传入 ``expansion``，整批共用一份引用目录与路径解析。调用方已经派生过本单元的
-    声明引用（如时效判定同时要声明与候选）时传入 ``declared``，省掉一次正文解析。
+    声明引用（如时效判定同时要声明与候选）时传入 ``declared``，省掉一次正文解析；调用方已从
+    同一份项目构造了引用目录时传入 ``catalog``，省掉一次目录重建。
     """
 
     if expansion is None:
-        expansion = ReferenceExpansionCache(project, project_path)
+        expansion = ReferenceExpansionCache(project, project_path, catalog=catalog)
     catalog = expansion.catalog
     if declared is None:
         declared = unit_reference_declarations(project, unit, catalog=catalog)

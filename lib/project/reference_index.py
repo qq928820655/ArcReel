@@ -155,10 +155,23 @@ def _normalize(value: object) -> str | None:
     """项目数据里记下的相对路径；外部 URL、绝对路径、点段与脏数据一律丢弃。"""
     if not isinstance(value, str) or not value or "\\" in value or "://" in value:
         return None
-    path = PurePosixPath(value.removeprefix("./"))
-    if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
-        return None
-    return path.as_posix()
+    if value.startswith("./"):
+        value = value[2:]
+    # 绝大多数路径本来就是规范形态：只在这些需要折叠/判点段的形态上才构造 PurePosixPath。
+    if (
+        not value
+        or value.startswith(("/", "../"))
+        or value == ".."
+        or "//" in value
+        or "/./" in value
+        or "/.." in value
+        or value.endswith(("/", "/."))
+    ):
+        path = PurePosixPath(value)
+        if path.is_absolute() or any(part in {"", ".", ".."} for part in path.parts):
+            return None
+        return path.as_posix()
+    return value
 
 
 def _read_json(path: Path) -> Any:
@@ -172,7 +185,8 @@ class ReferenceIndex:
 
     def __init__(self, project_dir: Path) -> None:
         self._project_dir = project_dir
-        self._directory_entries: dict[Path, dict[str, Path]] = {}
+        #: 目录 → {名称: (条目路径, 是否符号链接)}：路径规范化逐段查表，符号链接判定随列举一并缓存。
+        self._directory_entries: dict[Path, dict[str, tuple[Path, bool]]] = {}
         self._refs: dict[str, FileReference] = {}
         self._resources: set[tuple[str, str]] = set()
         self._item_episodes: dict[str, int] = {}
@@ -251,26 +265,29 @@ class ReferenceIndex:
         directory = self._project_dir
         parts: list[str] = []
         try:
-            for part in PurePosixPath(normalized).parts:
-                candidate = directory / part
-                if candidate.is_symlink():
-                    return rel
-                if directory not in self._directory_entries:
-                    self._directory_entries[directory] = {entry.name: entry for entry in directory.iterdir()}
-                entries = self._directory_entries[directory]
-                actual = entries.get(part)
-                if actual is None:
+            for part in normalized.split("/"):
+                entries = self._directory_entries.get(directory)
+                if entries is None:
+                    entries = self._directory_entries[directory] = {
+                        entry.name: (entry, entry.is_symlink()) for entry in directory.iterdir()
+                    }
+                found = entries.get(part)
+                if found is None:
+                    candidate = directory / part
+                    if candidate.is_symlink():
+                        return rel
                     identity = candidate.stat()
-                    actual = next(
+                    found = next(
                         (
-                            entry
-                            for entry in entries.values()
+                            (entry, is_link)
+                            for entry, is_link in entries.values()
                             if os.path.samestat(entry.stat(follow_symlinks=False), identity)
                         ),
                         None,
                     )
-                if actual is None:
+                if found is None or found[1]:
                     return rel
+                actual = found[0]
                 parts.append(actual.name)
                 directory = actual
         except (FileNotFoundError, NotADirectoryError):

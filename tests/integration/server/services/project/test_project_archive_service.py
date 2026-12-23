@@ -301,6 +301,22 @@ def _stage_legacy_narration_archive(pm: ProjectManager, project_dir: Path, archi
 
 
 class TestProjectArchiveService:
+    def test_snapshot_copy_hashes_hardlinked_media_in_original_order(self, tmp_path):
+        """硬链接的媒体并行取摘要，返回的 (路径, 摘要) 仍按遍历顺序与源树签名逐项一致。"""
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        _write_bytes(project_dir / "characters" / "Extra.png", b"extra-png")
+        _write_bytes(project_dir / "videos" / "scene_E1S02.mp4", b"mp4-2")
+        service = ProjectArchiveService(pm)
+        target_dir = tmp_path / "snapshot"
+
+        copied = service._copy_visible_tree(project_dir, target_dir)
+
+        assert copied == service._visible_tree_signature(project_dir)
+        media = dict(copied)
+        assert media["characters/Extra.png"] == hashlib.sha256(b"extra-png").hexdigest()
+        assert media["videos/scene_E1S02.mp4"] == hashlib.sha256(b"mp4-2").hexdigest()
+
     def test_export_includes_full_snapshot_and_empty_dirs(self, tmp_path):
         pm = ProjectManager(tmp_path / "projects")
         _create_project(pm)

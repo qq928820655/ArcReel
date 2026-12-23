@@ -230,3 +230,16 @@ def test_corrupt_project_data_fails_instead_of_reporting_unreferenced(indexed_pr
 
     with pytest.raises(json.JSONDecodeError):
         ReferenceIndex.build(indexed_project_dir)
+
+
+def test_reference_of_accepts_equivalent_relative_spellings(tmp_path: Path) -> None:
+    """引用索引把同一相对路径的等价写法（前导 ./、重复斜杠、内嵌 ./）认成同一路径，越界路径不落到真文件上。"""
+    _write(tmp_path / "project.json", {"title": "demo"})
+    _write(tmp_path / "characters" / "Hero.png", "png")
+    index = ReferenceIndex.build(tmp_path)
+
+    for spelling in ("./characters/Hero.png", "characters//Hero.png", "characters/./Hero.png"):
+        assert index.reference_of(spelling) == FileReference(FileRole.UNREFERENCED)
+    # 越界与点段路径不被规范化成项目内的真文件，按基础设施隐藏。
+    assert index.reference_of("../characters/Hero.png").role is FileRole.INFRASTRUCTURE
+    assert index.reference_of("characters/../characters/Hero.png").role is FileRole.INFRASTRUCTURE
