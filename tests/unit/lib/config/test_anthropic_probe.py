@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 
 import httpx
@@ -52,8 +53,63 @@ async def test_probe_messages_success(probe_client: httpx.AsyncClient) -> None:
     assert request_json(request) == {
         "model": "claude-3-5-sonnet-20241022",
         "max_tokens": 1,
+        "stream": True,
         "messages": [{"role": "user", "content": "ping"}],
     }
+
+
+def _sse(*events: dict) -> str:
+    """把若干 JSON 事件拼成 SSE 响应体。"""
+    return "".join(f"event: {e.get('type', 'x')}\ndata: {json.dumps(e, ensure_ascii=False)}\n\n" for e in events)
+
+
+async def test_probe_messages_streams_and_accepts_message_start(probe_client: httpx.AsyncClient) -> None:
+    """真流式网关：请求带 stream=true，读到 message_start 即判成功（与运行时 Claude SDK 一致）。"""
+    body = _sse(
+        {"type": "message_start", "message": {"id": "msg_1", "type": "message", "content": []}},
+        {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}},
+        {"type": "message_stop"},
+    )
+    with capture_http() as router:
+        route = router.post("https://api.example.com/v1/messages").mock(
+            return_value=httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+        )
+        result = await probe_messages(
+            base_url="https://api.example.com",
+            api_key="sk",
+            model="m",
+            http_client=probe_client,
+        )
+
+    assert result.success is True
+    assert request_json(only_request(route))["stream"] is True
+
+
+async def test_probe_messages_400_stream_required_is_reported(probe_client: httpx.AsyncClient) -> None:
+    """强制流式的网关在非流式下会 400 stream_required；流式探针应拿到真实 2xx 而非这条 400。"""
+    with capture_http() as router:
+        router.post("https://api.example.com/v1/messages").mock(
+            return_value=httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "stream_required",
+                        "message": "Jarvis answers in streaming mode only; set stream to true.",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
+        )
+        result = await probe_messages(
+            base_url="https://api.example.com",
+            api_key="sk",
+            model="gpt-6.1-sol",
+            http_client=probe_client,
+        )
+
+    assert result.success is False
+    assert result.status_code == 400
+    assert "stream_required" in (result.error or "")
 
 
 async def test_probe_messages_401_marks_failure(probe_client: httpx.AsyncClient) -> None:

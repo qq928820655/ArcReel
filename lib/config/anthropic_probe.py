@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import time
@@ -74,23 +75,73 @@ class ProbeResult:
     error: str | None  # 截断到 200 字符
 
 
-async def _post(
-    *,
-    url: str,
-    headers: dict[str, str],
-    payload: dict[str, Any],
-    timeout_s: float,
-    http_client: httpx.AsyncClient | None = None,
-) -> httpx.Response:
-    """POST 出站间接层；``http_client`` 缺省时用共享客户端。"""
-    client = http_client or get_http_client()
-    return await client.post(url, headers=headers, json=payload, timeout=timeout_s)
-
-
 def _truncate(s: str | None) -> str | None:
     if s is None:
         return None
     return s if len(s) <= _ERR_TRUNCATE else s[:_ERR_TRUNCATE] + "…"
+
+
+def _sse_json(block: str) -> Any:
+    """把一条 SSE 事件块里 ``data:`` 行的内容拼起来按 JSON 解析；无数据或非法时返回 ``None``。"""
+    data_lines = [line[5:].lstrip() for line in block.splitlines() if line.startswith("data:")]
+    if not data_lines:
+        return None
+    raw = "\n".join(data_lines)
+    if raw.strip() == "[DONE]":
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
+
+
+class _StreamVerdict(StrEnum):
+    """流式响应的判定结果：是否看到 anthropic 的 message_start / 是否读到非 anthropic 结构。"""
+
+    ANTHROPIC = "anthropic"
+    NOT_ANTHROPIC = "not_anthropic"
+    EMPTY = "empty"
+
+
+async def _read_stream_verdict(resp: httpx.Response) -> tuple[_StreamVerdict, str | None]:
+    """读取 2xx 流式响应，判断它是不是 anthropic 的流。
+
+    真流式网关（含强制 stream=true 的）逐条发 SSE，首个 ``message_start`` 事件的 ``message.type``
+    就是 ``"message"``——与运行时 Claude SDK 收到的结构一致，故以它为准判 anthropic。
+    也兼容「虽要 stream=true 却整段返回一个完整 message JSON」的网关：整块非 SSE 的 JSON 若能解析成
+    ``type=message`` 也算 anthropic。两者都不是时返回原始片段，供 classify 判 OPENAI_COMPAT_ONLY。
+    """
+    saw_message_start = False
+    collected = ""
+    buffer = ""
+    async for chunk in resp.aiter_text():
+        collected += chunk
+        buffer += chunk
+        while "\n\n" in buffer:
+            block, buffer = buffer.split("\n\n", 1)
+            event = _sse_json(block)
+            if isinstance(event, dict) and event.get("type") == "message_start":
+                message = event.get("message")
+                if not isinstance(message, dict) or message.get("type") == "message":
+                    saw_message_start = True
+                    break
+        if saw_message_start:
+            break
+    if saw_message_start:
+        return _StreamVerdict.ANTHROPIC, None
+
+    # 没有 SSE 的 message_start：可能是整段 JSON（非 SSE），也可能根本不是 anthropic。
+    whole = collected.strip()
+    if whole:
+        try:
+            data = json.loads(whole)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            if data.get("type") == "message":
+                return _StreamVerdict.ANTHROPIC, None
+            return _StreamVerdict.NOT_ANTHROPIC, "non-anthropic JSON: missing type=message"
+    return _StreamVerdict.NOT_ANTHROPIC, "non-anthropic response: no message_start event"
 
 
 async def probe_messages(
@@ -101,11 +152,15 @@ async def probe_messages(
     timeout_s: float = _MESSAGES_PROBE_TIMEOUT_S,
     http_client: httpx.AsyncClient | None = None,
 ) -> ProbeResult:
-    """POST {base_url}/v1/messages 发最小请求 (max_tokens=1)。
+    """POST {base_url}/v1/messages 发最小流式请求 (max_tokens=1, stream=true)。
+
+    走真流式（与运行时 Claude SDK 一致）：强制 ``stream=true`` 的网关（如 jarvisai）在非流式下会以
+    400 ``stream_required`` 拒绝，且非流式长时间无数据易被 CF 判空闲中断（524）。流式下首事件即到，
+    心跳不断。
 
     判定:
-    - 2xx 且响应 JSON 含 type=message → success
-    - 2xx 但响应不像 anthropic JSON → 判失败 (后续 classify 为 OPENAI_COMPAT_ONLY)
+    - 2xx 且流里出现 ``message_start``（或整段 JSON ``type=message``）→ success
+    - 2xx 但不是 anthropic 结构 → 判失败 (后续 classify 为 OPENAI_COMPAT_ONLY)
     - 非 2xx → 失败 (上游错误 body 截 200 字符放入 error 字段)
     - 网络异常/超时 → 失败 (status_code=None)
     """
@@ -113,12 +168,27 @@ async def probe_messages(
     payload = {
         "model": model,
         "max_tokens": 1,
+        "stream": True,
         "messages": [{"role": "user", "content": "ping"}],
     }
     headers = {**anthropic_auth_headers(api_key), "content-type": "application/json"}
+    client = http_client or get_http_client()
     started = time.perf_counter()
     try:
-        resp = await _post(url=url, headers=headers, payload=payload, timeout_s=timeout_s, http_client=http_client)
+        async with client.stream("POST", url, headers=headers, json=payload, timeout=timeout_s) as resp:
+            if resp.status_code >= 400:
+                body = await resp.aread()
+                elapsed = int((time.perf_counter() - started) * 1000)
+                logger.info("probe_messages url=%s status=%d elapsed_ms=%d", url, resp.status_code, elapsed)
+                return ProbeResult(
+                    success=False,
+                    status_code=resp.status_code,
+                    latency_ms=elapsed,
+                    error=_truncate(body.decode("utf-8", "replace")),
+                )
+            verdict, err = await _read_stream_verdict(resp)
+            elapsed = int((time.perf_counter() - started) * 1000)
+            logger.info("probe_messages url=%s status=%d elapsed_ms=%d", url, resp.status_code, elapsed)
     except httpx.ReadTimeout as exc:
         elapsed = int((time.perf_counter() - started) * 1000)
         logger.info("probe_messages timeout url=%s elapsed_ms=%d", url, elapsed)
@@ -128,35 +198,14 @@ async def probe_messages(
         logger.info("probe_messages network err url=%s elapsed_ms=%d", url, elapsed)
         return ProbeResult(success=False, status_code=None, latency_ms=elapsed, error=_truncate(str(exc)))
 
-    elapsed = int((time.perf_counter() - started) * 1000)
-    logger.info("probe_messages url=%s status=%d elapsed_ms=%d", url, resp.status_code, elapsed)
-
-    if resp.status_code >= 400:
-        return ProbeResult(
-            success=False,
-            status_code=resp.status_code,
-            latency_ms=elapsed,
-            error=_truncate(resp.text),
-        )
-
-    # 2xx：检查是否真的是 anthropic JSON（识别 OpenAI 兼容代理冒充）
-    try:
-        data = resp.json()
-    except ValueError:
-        return ProbeResult(
-            success=False,
-            status_code=resp.status_code,
-            latency_ms=elapsed,
-            error="non-anthropic response: not JSON",
-        )
-    if not isinstance(data, dict) or data.get("type") != "message":
-        return ProbeResult(
-            success=False,
-            status_code=resp.status_code,
-            latency_ms=elapsed,
-            error="non-anthropic JSON: missing type=message",
-        )
-    return ProbeResult(success=True, status_code=resp.status_code, latency_ms=elapsed, error=None)
+    if verdict is _StreamVerdict.ANTHROPIC:
+        return ProbeResult(success=True, status_code=resp.status_code, latency_ms=elapsed, error=None)
+    return ProbeResult(
+        success=False,
+        status_code=resp.status_code,
+        latency_ms=elapsed,
+        error=err,
+    )
 
 
 def classify_probe_failure(result: ProbeResult) -> DiagnosisCode:
