@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-# 扫描的媒体子目录：与公开媒体端点（``server.routers.files.PUBLIC_MEDIA_DIRS``）对齐，
+# 扫描的媒体子目录：与公开媒体端点（``lib.project.public_media.PUBLIC_MEDIA_DIRS``）对齐，
 # 只差 ``renders/``——成片按版本键定址，不参与 cache-bust。
 _MEDIA_SUBDIRS = (
     "storyboards",

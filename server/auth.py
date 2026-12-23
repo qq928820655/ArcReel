@@ -212,7 +212,7 @@ def verify_token(token: str) -> dict | None:
     return payload
 
 
-DOWNLOAD_TOKEN_EXPIRY_SECONDS = 300  # 5 分钟
+DOWNLOAD_TOKEN_EXPIRY_SECONDS = 24 * 60 * 60  # 24 小时
 
 
 def create_download_token(username: str, project_name: str) -> str:

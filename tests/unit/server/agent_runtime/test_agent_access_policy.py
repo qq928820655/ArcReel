@@ -195,7 +195,7 @@ def test_protected_media_covers_every_public_media_location() -> None:
     都在 Agent 写保护里。新增媒体位置只登记到公开端点时，Agent 能绕过项目回收站直接覆盖或删除它。"""
     from lib.project.data_validator import DataValidator
     from server.agent_runtime.agent_access_policy import AGENT_PROTECTED_MEDIA_DIRS, AGENT_PROTECTED_MEDIA_FILES
-    from server.routers.files import PUBLIC_MEDIA_DIRS, is_public_media_path
+    from lib.project.public_media import PUBLIC_MEDIA_DIRS, is_public_media_path
 
     assert set(AGENT_PROTECTED_MEDIA_DIRS) >= PUBLIC_MEDIA_DIRS
     root_media = {name for name in DataValidator.ALLOWED_ROOT_ENTRIES if is_public_media_path((name,))}

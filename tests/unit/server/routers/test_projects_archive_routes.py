@@ -15,7 +15,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from lib.project.project_manager import ProjectManager
-from server.auth import CurrentUserInfo, create_download_token, create_token, get_current_user
+from server.auth import (
+    DOWNLOAD_TOKEN_EXPIRY_SECONDS,
+    CurrentUserInfo,
+    create_download_token,
+    create_token,
+    get_current_user,
+)
 from server.routers import projects
 from tests.auth_deps import AUTH_DEPENDENCIES
 from tests.fakes import use_project_manager
@@ -210,7 +216,7 @@ class TestProjectArchiveRoutes:
         assert response.status_code == 200
         data = response.json()
         assert "download_token" in data
-        assert data["expires_in"] == 300
+        assert data["expires_in"] == DOWNLOAD_TOKEN_EXPIRY_SECONDS == 24 * 60 * 60
         assert "diagnostics" in data
 
     def test_export_token_endpoint_project_not_found(self, tmp_path, monkeypatch):
@@ -273,6 +279,56 @@ class TestProjectArchiveRoutes:
             )
 
         assert response.status_code == 200
+
+    def test_export_manifest_lists_entries_and_download_urls(self, tmp_path, monkeypatch):
+        pm = ProjectManager(tmp_path / "projects")
+        _create_demo_project(pm)
+        _write_bytes(pm.get_project_path("demo") / "output" / "final.mp4", b"mp4")
+        client = _client(monkeypatch, pm)
+
+        with client:
+            response = client.post("/api/v1/projects/demo/export/manifest?scope=current")
+
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        payload = response.json()
+        assert payload["project_name"] == "demo"
+        assert payload["scope"] == "current"
+        assert payload["manifest"]["project_name"] == "demo"
+        assert payload["download_name"].startswith("demo-")
+        assert payload["urls"] == {
+            "public": "/api/v1/files/{project}/{path}",
+            "protected": "/api/v1/projects/{project}/file-view/content?path={path}&download=1",
+        }
+        entries = {entry["path"]: entry for entry in payload["entries"]}
+        assert entries["project.json"]["mode"] == "inline"
+        assert "content_base64" in entries["project.json"]
+        assert entries["storyboards/scene_E1S01.png"]["mode"] == "public"
+        assert entries["output/final.mp4"]["mode"] == "protected"
+        assert entries["project.json"]["sha256"]
+
+    def test_export_manifest_rejects_unknown_scope_and_project(self, tmp_path, monkeypatch):
+        pm = ProjectManager(tmp_path / "projects")
+        _create_demo_project(pm)
+        client = _client(monkeypatch, pm)
+
+        with client:
+            invalid = client.post("/api/v1/projects/demo/export/manifest?scope=invalid")
+            missing = client.post("/api/v1/projects/missing/export/manifest?scope=current")
+
+        assert invalid.status_code == 422
+        assert missing.status_code == 404
+
+    def test_export_manifest_requires_authentication(self, tmp_path, monkeypatch):
+        pm = ProjectManager(tmp_path / "projects")
+        _create_demo_project(pm)
+        use_project_manager(monkeypatch, pm)
+        app = FastAPI()
+        app.include_router(projects.router, prefix="/api/v1", dependencies=AUTH_DEPENDENCIES)
+        with TestClient(app) as anonymous:
+            response = anonymous.post("/api/v1/projects/demo/export/manifest?scope=current")
+
+        assert response.status_code == 401
 
     def test_export_scope_invalid(self, tmp_path, monkeypatch):
         pm = ProjectManager(tmp_path / "projects")
@@ -361,26 +417,28 @@ class TestProjectArchiveDiagnosticsLocalization:
         assert not _has_cjk(diagnostics)
 
 
-async def test_export_cancelled_while_packing_leaves_no_archive(tmp_path, monkeypatch):
-    """打包进行中被取消：等线程打包完再传播取消，调用方按登记回收 zip。"""
+async def test_export_cancelled_while_preparing_leaves_no_snapshot(tmp_path, monkeypatch):
+    """快照准备中被取消：等线程准备完再传播取消，未交付的快照随之回收。"""
     started = threading.Event()
     release = threading.Event()
-    packed = threading.Event()
-    archive_path = tmp_path / "demo-export.zip"
+    cleaned = threading.Event()
+
+    class _Prepared:
+        def cleanup(self) -> None:
+            cleaned.set()
 
     class _BlockingArchiveService:
         @asynccontextmanager
         async def export_materials_held(self, project_name: str, *, scope: str = "full") -> AsyncGenerator[None]:
             yield  # 项目没有远端图片，不需要取回
 
-        def export_project(self, project_name: str, *, scope: str = "full") -> tuple[Path, str]:
+        def prepare_project_export(self, project_name: str, *, scope: str = "full") -> _Prepared:
             started.set()
             release.wait(5)
-            try:
-                archive_path.write_bytes(b"zip")
-                return archive_path, f"{project_name}.zip"
-            finally:
-                packed.set()
+            return _Prepared()
+
+        def iter_project_export(self, prepared: _Prepared):
+            yield b"zip"
 
     monkeypatch.setattr(projects, "verify_download_token", lambda *_args: None)
     task = asyncio.create_task(
@@ -400,6 +458,5 @@ async def test_export_cancelled_while_packing_leaves_no_archive(tmp_path, monkey
         release.set()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert await asyncio.to_thread(packed.wait, 5)
 
-    assert not archive_path.exists()
+    assert cleaned.is_set()

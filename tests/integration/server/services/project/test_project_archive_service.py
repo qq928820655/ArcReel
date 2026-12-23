@@ -32,6 +32,7 @@ from lib.artifacts.artifact_manifest import (
 from lib.artifacts.formal_write import project_metadata_lock
 from lib.artifacts.rendered_artifact import commit_rendered_artifact
 from lib.artifacts.version_manager import VersionManager
+from lib.agent.agent_memory_paths import project_memory_dir
 from lib.bgm.library import bgm_key
 from lib.bgm.service import BgmLibraryService
 from lib.edit_timeline import EditTimelineService, RevisionAuthor
@@ -327,6 +328,34 @@ class TestProjectArchiveService:
             assert "demo/style_reference.png" in names
             assert "demo/.DS_Store" not in names
             assert "demo/.hidden/secret.txt" not in names
+
+    def test_project_memory_round_trips_through_archive(self, tmp_path):
+        """项目记忆随项目归档导出，导入后原样还原到目标项目的 .arcreel/memory/。"""
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        memory_dir = project_memory_dir(project_dir)
+        _write_text(memory_dir / "MEMORY.md", "- [风格](style.md)\n")
+        _write_text(memory_dir / "style.md", "---\ntype: project\n---\n水墨淡彩\n")
+        # 非法的子目录与隐藏文件不进包
+        _write_text(memory_dir / "notes.md", "not top-level")
+        _write_text(memory_dir / ".draft.md", "hidden")
+
+        service = ProjectArchiveService(pm)
+        archive_path, _ = service.export_project("demo")
+        with zipfile.ZipFile(archive_path) as archive:
+            names = set(archive.namelist())
+            assert "demo/arcreel-memory/MEMORY.md" in names
+            assert "demo/arcreel-memory/style.md" in names
+            assert "demo/arcreel-memory/.draft.md" not in names
+
+        shutil.rmtree(project_dir)
+        service.import_project_archive(archive_path, uploaded_filename="demo.zip")
+
+        imported_memory = project_memory_dir(pm.get_project_path("demo"))
+        assert (imported_memory / "MEMORY.md").read_text(encoding="utf-8") == "- [风格](style.md)\n"
+        assert "水墨淡彩" in (imported_memory / "style.md").read_text(encoding="utf-8")
+        # 旁路目录不该留在项目根下
+        assert not (pm.get_project_path("demo") / "arcreel-memory").exists()
 
     @pytest.mark.parametrize("scope", ["full", "current"])
     def test_export_includes_end_frame_snapshots(self, tmp_path, scope):

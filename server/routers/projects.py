@@ -20,15 +20,13 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi import Path as FastAPIPath
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
-
-# fastapi 只 re-export 复数的 BackgroundTasks，单数版本只能取 starlette。
-from starlette.background import BackgroundTask
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +100,13 @@ from lib.workflow.workflow_state import (
     WorkflowStateService,
     WorkflowStatus,
 )
-from server.auth import CurrentUser, create_download_token, reject_embedded_agent, verify_download_token
+from server.auth import (
+    DOWNLOAD_TOKEN_EXPIRY_SECONDS,
+    CurrentUser,
+    create_download_token,
+    reject_embedded_agent,
+    verify_download_token,
+)
 from server.dependencies import require_project_migration_ok
 from server.i18n import DisplayNamesCatalog, Locale, Translator
 from server.routers._coalesce import RequestCoalescer
@@ -529,7 +533,7 @@ async def create_export_token(
         download_token = create_download_token(username, name)
         return {
             "download_token": download_token,
-            "expires_in": 300,
+            "expires_in": DOWNLOAD_TOKEN_EXPIRY_SECONDS,
             "diagnostics": diagnostics,
         }
     except (HTTPException, ApiError):
@@ -537,6 +541,49 @@ async def create_export_token(
     except Exception as exc:
         logger.exception("请求处理失败")
         raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
+
+
+@router.post("/projects/{name}/export/manifest")
+async def get_export_file_manifest(
+    name: str,
+    _t: Translator,
+    archive_service: ArchiveServiceDep,
+    scope: str = Query("full"),
+):
+    """项目导出的文件清单：与 ZIP 归档同口径，供客户端多线程拉取原始文件。
+
+    清单里的条目分三种：``inline`` 随清单携带字节（修复/裁剪后的结构文件），``public`` 经
+    公开媒体端点免认证拉取，``protected`` 带 Bearer 经文件视图端点拉取。客户端按清单拉完
+    全部条目、校验摘要后，按路径落盘即得到可导入的项目目录/归档。
+    """
+    if scope not in ("full", "current"):
+        raise HTTPException(status_code=422, detail=_t("scope_invalid"))
+
+    def _build():
+        if not get_project_manager().project_exists(name):
+            raise HTTPException(status_code=404, detail=_t("project_not_found", name=name))
+        return archive_service.prepare_export_file_manifest(name, scope=scope)
+
+    try:
+        async with archive_service.export_materials_held(name, scope=scope):
+            manifest = await run_sync_transaction(_build)
+    except FileNotFoundError as exc:
+        raise NotFoundError("project_not_found", name=name) from exc
+    except (HTTPException, ApiError):
+        raise
+    except Exception as exc:
+        logger.exception("请求处理失败")
+        raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
+
+    payload = {
+        **manifest.to_payload(),
+        "download_name": f"{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip",
+        "urls": {
+            "public": "/api/v1/files/{project}/{path}",
+            "protected": "/api/v1/projects/{project}/file-view/content?path={path}&download=1",
+        },
+    }
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @self_auth_router.get("/projects/{name}/export")
@@ -563,28 +610,18 @@ async def export_project_archive(
     except pyjwt.InvalidTokenError as exc:
         raise HTTPException(status_code=401, detail=_t("download_token_invalid")) from exc
 
-    # zip 一落盘就登记：打包进行中被取消时返回值随之丢弃，finally 按登记回收；
-    # 交给 FileResponse 之后由响应的后台任务回收。
-    archive_paths: list[Path] = []
+    prepared_box: list[Any] = []
 
-    def _export() -> tuple[Path, str]:
-        archive_path, download_name = archive_service.export_project(name, scope=scope)
-        archive_paths.append(archive_path)
-        return archive_path, download_name
+    def _prepare() -> Any:
+        prepared = archive_service.prepare_project_export(name, scope=scope)
+        prepared_box.append(prepared)
+        return prepared
 
-    handed_off = False
     try:
-        # 归档带远端图片的真实内容：先取回被清理的工作文件，打包期间登记使用。
+        # 归档带远端图片的真实内容：先取回被清理的工作文件，快照准备期间登记使用。
+        # 快照准备是同步的，期间被取消时等线程跑完再传播，未交付的快照在这里回收。
         async with archive_service.export_materials_held(name, scope=scope):
-            archive_path, download_name = await run_sync_transaction(_export)
-        response = FileResponse(
-            archive_path,
-            media_type="application/zip",
-            filename=download_name,
-            background=BackgroundTask(_cleanup_temp_file, str(archive_path)),
-        )
-        handed_off = True
-        return response
+            prepared = await run_sync_transaction(_prepare)
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=name) from exc
     except (HTTPException, ApiError):
@@ -592,10 +629,31 @@ async def export_project_archive(
     except Exception as exc:
         logger.exception("请求处理失败")
         raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
-    finally:
-        if not handed_off:
-            for path in archive_paths:
-                await run_noninterruptible_sync(_cleanup_temp_file, str(path))
+    except BaseException:
+        # 取消：线程已跑完并拿到快照，返回路径不会执行，在这里回收。
+        for pending in prepared_box:
+            pending.cleanup()
+        raise
+    try:
+        # 就绪快照不再依赖工作文件租约：快照成员已落定（媒体硬链接共享 inode，结构文件按字节复制）。
+        # ZIP 边打边发，不经磁盘临时文件；响应读完或断开后由生成器的 finally 清理快照。
+        quoted = quote(prepared.download_name)
+        disposition = (
+            f"attachment; filename*=utf-8''{quoted}"
+            if quoted != prepared.download_name
+            else f'attachment; filename="{prepared.download_name}"'
+        )
+        return StreamingResponse(
+            archive_service.iter_project_export(prepared),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": disposition,
+                "Cache-Control": "no-store",
+            },
+        )
+    except BaseException:
+        prepared.cleanup()
+        raise
 
 
 _NO_ACTIVITY = datetime.min.replace(tzinfo=UTC)

@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
+import hashlib
 import json
 import logging
 import os
 import secrets
 import shutil
+import socket
 import stat
 import tempfile
+import threading
 import zipfile
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
@@ -21,6 +26,8 @@ from typing import Any, NoReturn, Protocol
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from arcreel_market_core.validation_messages import MessageRef, ValidationMessage
+from lib.agent.agent_memory_paths import ARCREEL_DIRNAME, MEMORY_DIRNAME, project_memory_dir
+from lib.agent.agent_memory_store import is_valid_memory_filename
 from lib.artifacts.artifact_activation import (
     ensure_imported_artifact_target_state,
     snapshot_preserved_artifact_manifest,
@@ -93,6 +100,7 @@ from lib.project.project_migrations.v19_to_v20_bare_provider_models import (
     migrate_project_dict as freeze_bare_provider_models,
 )
 from lib.project.project_schema import project_schema_is_current
+from lib.project.public_media import is_public_media_path
 from lib.project.resource_paths import (
     CHARACTER_DERIVATIVE_RESOURCE_TYPE,
     END_FRAME_RESOURCE_TYPE,
@@ -183,6 +191,11 @@ logger = logging.getLogger(__name__)
 ARCHIVE_MANIFEST_NAME = "arcreel-export.json"
 #: 归档信封里随带的供应商素材关联（``ArchivedLink.to_payload`` 的列表）；没有可带的关联时不写这个字段。
 ARCHIVED_LINKS_KEY = "provider_asset_links"
+#: 归档内项目记忆（``<项目>/.arcreel/memory/``）所在的目录名，位于项目根下。
+#: 记忆本体是隐藏目录 ``.arcreel/memory``，正常遍历与归档都被跳过，导出与导入因此显式处理它：
+#: 导出把记忆文件写进这个非隐藏的旁路目录（隐藏目录在解压时会被丢弃），导入再把它还原到
+#: 目标项目的 ``.arcreel/memory/``。不直接用隐藏名，是为了让解压与既有安全校验复用同一套逻辑。
+ARCHIVE_MEMORY_DIRNAME = "arcreel-memory"
 ARCHIVE_FORMAT_VERSION = 2
 ARCHIVE_SCRIPT_SCHEMA_VERSION = 2
 DEFAULT_IMPORT_FILENAME = "imported-project.zip"
@@ -272,6 +285,87 @@ class ArchiveMember:
     info: zipfile.ZipInfo
     parts: tuple[str, ...]
     is_dir: bool
+
+
+@dataclass
+class PreparedProjectExport:
+    """已就绪的导出快照：修复、迁移、校验与清单都已完成，只剩把内容打进 ZIP。
+
+    快照里的媒体成员与源项目硬链接共享 inode，所以它在盘上几乎不占空间；
+    ``cleanup`` 删除快照目录（只摘链接，不动源项目文件）。
+    """
+
+    project_name: str
+    scope: str
+    temp_dir: tempfile.TemporaryDirectory[str]
+    snapshot_dir: Path
+    manifest: dict[str, Any]
+    download_name: str
+    _cleaned: bool = field(default=False, init=False, repr=False)
+
+    def cleanup(self) -> None:
+        """幂等回收：可能由流式生成器的 finally 与响应的后台任务各调一次。"""
+        if self._cleaned:
+            return
+        self._cleaned = True
+        self.temp_dir.cleanup()
+
+
+#: 导出清单里条目的三种来源：公开媒体端点免认证直取、受保护 API 带 Bearer 取、内联随清单携带字节。
+EXPORT_FILE_MODE_PUBLIC = "public"
+EXPORT_FILE_MODE_PROTECTED = "protected"
+EXPORT_FILE_MODE_INLINE = "inline"
+
+
+@dataclass(frozen=True)
+class ExportFileEntry:
+    """导出清单里的一条文件：归档内相对路径、字节数、内容摘要与下载方式。
+
+    ``mode`` 为 ``public`` 时经公开媒体端点免认证拉取，``protected`` 时带 Bearer 经文件视图
+    端点拉取，``inline`` 时字节随清单携带（``content_base64``，可选 gzip）。``source_path``
+    是拉取时在源项目里的相对路径，仅当它与归档内路径不同时给出（项目记忆旁路目录）。
+    """
+
+    path: str
+    size: int
+    sha256: str
+    mode: str
+    source_path: str | None = None
+    content_base64: str | None = None
+    content_encoding: str | None = None
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "path": self.path,
+            "size": self.size,
+            "sha256": self.sha256,
+            "mode": self.mode,
+        }
+        if self.source_path is not None:
+            payload["source_path"] = self.source_path
+        if self.content_base64 is not None:
+            payload["content_base64"] = self.content_base64
+        if self.content_encoding is not None:
+            payload["content_encoding"] = self.content_encoding
+        return payload
+
+
+@dataclass(frozen=True)
+class ExportFileManifest:
+    """项目导出的文件清单：与 ZIP 归档同口径的修复结果、信封与裁剪，只是不打包。"""
+
+    project_name: str
+    scope: str
+    manifest: dict[str, Any]
+    entries: tuple[ExportFileEntry, ...]
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "project_name": self.project_name,
+            "scope": self.scope,
+            "manifest": self.manifest,
+            "entries": [entry.to_payload() for entry in self.entries],
+        }
 
 
 @dataclass(frozen=True)
@@ -428,6 +522,16 @@ def _registry_supported_durations(project: dict[str, Any]) -> list[int] | None:
     return sorted(set(with_references) | set(without_references))
 
 
+#: 导出快照里必须按字节真复制的后缀：结构文件会被修复与迁移就地改写（``_write_json_file`` 原地写），
+#: 硬链接会写穿源项目；其余（媒体等）只读不写，可安全硬链接共享 inode，省掉与项目等大的快照空间。
+_SNAPSHOT_COPY_SUFFIXES = frozenset({".json", ".txt", ".md"})
+
+#: 内联条目启用 gzip 的收益门槛：压缩后小于原字节的这个比例才压缩，否则直接 base64。
+_EXPORT_INLINE_GZIP_MIN_RATIO = 0.9
+#: 与源项目字节不同的媒体超过这个字节数时，改在源项目版本快照里找同字节文件走下载，不塞进清单。
+_EXPORT_INLINE_LARGE_MEDIA_LIMIT = 8 * 1024 * 1024
+
+
 class ProjectArchiveService:
     # 渲染产物（成片等）随时可从项目内容重新渲染，不进归档；它们的清单条目也一并剔除，导入后读 missing。
     _ARCHIVE_EXCLUDED_ROOTS = frozenset({RENDERS_DIRNAME})
@@ -546,52 +650,131 @@ class ProjectArchiveService:
         *,
         scope: str = "full",
     ) -> tuple[Path, str]:
-        self._validate_scope(scope)
-        if not self.project_manager.project_exists(project_name):
-            raise FileNotFoundError(f"项目 '{project_name}' 不存在或未初始化")
-
+        prepared = self.prepare_project_export(project_name, scope=scope)
         fd, archive_path_str = tempfile.mkstemp(
             prefix=f"{project_name}-",
             suffix=".zip",
         )
         os.close(fd)
         archive_path = Path(archive_path_str)
-
-        temp_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
-            temp_dir, snapshot_dir, manifest, _ = self._prepare_export_snapshot(project_name, scope=scope)
-            archived_links = self._archived_links(project_name, snapshot_dir, scope)
-            if archived_links:
-                manifest[ARCHIVED_LINKS_KEY] = [link.to_payload() for link in archived_links]
-            with zipfile.ZipFile(
-                archive_path,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-            ) as archive:
-                self._write_directory_entry(archive, (project_name,))
-                archive.writestr(
-                    f"{project_name}/{ARCHIVE_MANIFEST_NAME}",
-                    json.dumps(
-                        manifest,
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                )
-                self._write_snapshot_members(
-                    archive,
-                    snapshot_dir,
-                    project_name=project_name,
-                    scope=scope,
-                )
+            self.write_export_archive(prepared, archive_path)
         except BaseException:
             archive_path.unlink(missing_ok=True)  # hard-delete: temp -- 导出失败的半成品归档
             raise
         finally:
-            if temp_dir is not None:
-                temp_dir.cleanup()
+            prepared.cleanup()
+        return archive_path, prepared.download_name
 
+    def prepare_project_export(
+        self,
+        project_name: str,
+        *,
+        scope: str = "full",
+    ) -> PreparedProjectExport:
+        """把导出所需的全部准备做完并返回就绪快照；失败时不留任何临时文件。"""
+        self._validate_scope(scope)
+        if not self.project_manager.project_exists(project_name):
+            raise FileNotFoundError(f"项目 '{project_name}' 不存在或未初始化")
+
+        temp_dir, snapshot_dir, manifest, _ = self._prepare_export_snapshot(project_name, scope=scope)
+        try:
+            archived_links = self._archived_links(project_name, snapshot_dir, scope)
+            if archived_links:
+                manifest[ARCHIVED_LINKS_KEY] = [link.to_payload() for link in archived_links]
+        except BaseException:
+            temp_dir.cleanup()
+            raise
         download_name = f"{project_name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
-        return archive_path, download_name
+        return PreparedProjectExport(
+            project_name=project_name,
+            scope=scope,
+            temp_dir=temp_dir,
+            snapshot_dir=snapshot_dir,
+            manifest=manifest,
+            download_name=download_name,
+        )
+
+    def prepare_export_file_manifest(
+        self,
+        project_name: str,
+        *,
+        scope: str = "full",
+    ) -> ExportFileManifest:
+        """生成与 ZIP 导出同口径的文件清单，不打包、不留临时快照。
+
+        条目按 ZIP 归档里的成员顺序与内容给出：修复/裁剪后的结构文件作为内联条目随清单携带
+        字节，其余文件按公开媒体白名单分公开与受保护两类，由客户端多线程经各自端点拉取。
+        """
+        prepared = self.prepare_project_export(project_name, scope=scope)
+        try:
+            entries = self._export_file_entries(prepared)
+        finally:
+            prepared.cleanup()
+        return ExportFileManifest(
+            project_name=project_name,
+            scope=scope,
+            manifest=prepared.manifest,
+            entries=tuple(entries),
+        )
+
+    def write_export_archive(self, prepared: PreparedProjectExport, sink: str | Path | Any) -> None:
+        """把就绪快照写成 ZIP；``sink`` 可以是路径，也可以是只支持 ``write`` 的不可 seek 二进制流。"""
+        with zipfile.ZipFile(
+            sink,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+        ) as archive:
+            self._write_directory_entry(archive, (prepared.project_name,))
+            archive.writestr(
+                f"{prepared.project_name}/{ARCHIVE_MANIFEST_NAME}",
+                json.dumps(
+                    prepared.manifest,
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+            )
+            self._write_snapshot_members(
+                archive,
+                prepared.snapshot_dir,
+                project_name=prepared.project_name,
+                scope=prepared.scope,
+            )
+
+    def iter_project_export(
+        self,
+        prepared: PreparedProjectExport,
+        *,
+        chunk_size: int = 1024 * 1024,
+    ) -> Iterator[bytes]:
+        """把就绪快照打包成 ZIP 并逐块产出，不落盘临时文件。
+
+        打包在线程里写进 socketpair 的一端，本生成器从另一端按块读；消费者提前关闭时
+        线程写端会收到 ``BrokenPipeError`` 并自行退出，快照目录在 ``finally`` 里清理。
+        """
+        reader, writer = socket.socketpair()
+        errors: list[BaseException] = []
+
+        def _produce() -> None:
+            try:
+                with os.fdopen(writer.detach(), "wb") as sink:
+                    self.write_export_archive(prepared, sink)
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=_produce, name=f"export-{prepared.project_name}", daemon=True)
+        worker.start()
+        try:
+            with os.fdopen(reader.detach(), "rb") as source:
+                while chunk := source.read(chunk_size):
+                    yield chunk
+        finally:
+            reader.close()
+            writer.close()
+            worker.join()
+            prepared.cleanup()
+        if errors:
+            raise errors[0]
 
     def _archived_links(self, project_name: str, snapshot_dir: Path, scope: str) -> list[ArchivedLink]:
         """归档要带的供应商素材关联：包里每条版本记录所属内容版本的可用关联，摘要须与记录一致。
@@ -760,6 +943,10 @@ class ProjectArchiveService:
                         root_parts,
                         staging_dir,
                     )
+
+                    # 记忆旁路目录在解压后立刻归位到项目的 .arcreel/memory/：它不在项目白名单里，
+                    # 留在暂存树会被校验当成未识别顶层条目。归位后校验与迁移都只看到正常的项目目录。
+                    self._restore_archived_project_memory(staging_dir)
 
                     # 版本历史先于修复与迁移收口：后续步骤读取 versions.json 时只见到已校验的快照路径。
                     self._confine_version_history(staging_dir)
@@ -1007,14 +1194,68 @@ class ProjectArchiveService:
         info.external_attr = (0o40755 & 0xFFFF) << 16
         archive.writestr(info, b"")
 
-    def _write_snapshot_members(
+    @staticmethod
+    def _project_memory_files(source_dir: Path) -> list[Path]:
+        """项目记忆目录里的顶层记忆文件：合法名、是文件、非符号链接，按名称排序。
+
+        只带合法的顶层 ``*.md``（与记忆列表、读写同一把尺子），索引 ``MEMORY.md`` 一并带上；
+        子目录、隐藏文件、临时文件与符号链接都不进包。记忆目录不存在或读不出时返回空表。
+        """
+        memory_dir = project_memory_dir(source_dir)
+        if not memory_dir.is_dir() or memory_dir.is_symlink():
+            return []
+        try:
+            entries = sorted(memory_dir.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return []
+        return [
+            path for path in entries if is_valid_memory_filename(path.name) and path.is_file() and not path.is_symlink()
+        ]
+
+    def _restore_archived_project_memory(self, staging_dir: Path) -> None:
+        """把归档里的记忆旁路目录 ``arcreel-memory/`` 还原到暂存项目的 ``.arcreel/memory/``。
+
+        只搬合法的顶层 ``*.md``，其余条目（子目录、隐藏文件、非法名）丢弃；没有旁路目录或
+        没有可搬的文件时什么也不做。搬完删除旁路目录，让校验看不到这个非标准顶层条目。
+        """
+        archived_dir = staging_dir / ARCHIVE_MEMORY_DIRNAME
+        if not archived_dir.is_dir() or archived_dir.is_symlink():
+            return
+        try:
+            entries = sorted(archived_dir.iterdir(), key=lambda item: item.name)
+        except OSError:
+            return
+        files = [
+            path for path in entries if is_valid_memory_filename(path.name) and path.is_file() and not path.is_symlink()
+        ]
+        if files:
+            target_dir = project_memory_dir(staging_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for path in files:
+                shutil.copy2(path, target_dir / path.name)
+        shutil.rmtree(archived_dir, ignore_errors=True)  # hard-delete: temp -- 解压后的记忆旁路目录
+
+    @dataclass(frozen=True)
+    class _ExportMember:
+        """归档里的一个成员：目录、磁盘文件或内联字节（裁剪后的 versions.json）。"""
+
+        relative_path: str
+        is_dir: bool = False
+        source_path: Path | None = None
+        source_relative_path: str | None = None
+        inline_bytes: bytes | None = None
+
+    def _iter_snapshot_export_members(
         self,
-        archive: zipfile.ZipFile,
         snapshot_dir: Path,
         *,
         project_name: str,
         scope: str,
-    ) -> None:
+    ) -> Iterator[_ExportMember]:
+        """按归档成员顺序逐个给出快照里的目录与文件；``scope=current`` 时 versions.json 为裁剪结果。
+
+        同时负责 ``arcreel-memory/`` 旁路目录，ZIP 打包与文件清单因此共用同一份成员定义。
+        """
         is_current = scope == "current"
         trimmed_versions: dict[str, Any] | None = None
         retained_version_files: frozenset[str] = frozenset()
@@ -1062,28 +1303,174 @@ class ProjectArchiveService:
                 ]
 
             if relative_dir != Path("."):
-                self._write_directory_entry(
-                    archive,
-                    (project_name, *relative_dir.parts),
-                )
+                yield self._ExportMember(relative_path=relative_dir.as_posix(), is_dir=True)
 
             for filename in visible_files:
                 source_path = current_path / filename
-                archive_name = Path(project_name, relative_dir, filename).as_posix()
+                relative_path = Path(relative_dir, filename).as_posix()
 
                 if is_current and relative_dir.parts == ("versions",) and filename == "versions.json":
                     assert trimmed_versions is not None
-                    archive.writestr(
-                        archive_name,
-                        json.dumps(
+                    yield self._ExportMember(
+                        relative_path=relative_path,
+                        inline_bytes=json.dumps(
                             trimmed_versions,
                             ensure_ascii=False,
                             indent=2,
-                        ),
+                        ).encode("utf-8"),
                     )
                     continue
 
-                archive.write(source_path, arcname=archive_name)
+                yield self._ExportMember(relative_path=relative_path, source_path=source_path)
+
+        for path in self._project_memory_files(self.project_manager.get_project_path(project_name)):
+            yield self._ExportMember(
+                relative_path=Path(ARCHIVE_MEMORY_DIRNAME, path.name).as_posix(),
+                source_path=path,
+                source_relative_path=Path(ARCREEL_DIRNAME, MEMORY_DIRNAME, path.name).as_posix(),
+            )
+
+    def _write_snapshot_members(
+        self,
+        archive: zipfile.ZipFile,
+        snapshot_dir: Path,
+        *,
+        project_name: str,
+        scope: str,
+    ) -> None:
+        for member in self._iter_snapshot_export_members(snapshot_dir, project_name=project_name, scope=scope):
+            if member.is_dir:
+                self._write_directory_entry(archive, (project_name, *Path(member.relative_path).parts))
+                continue
+            archive_name = Path(project_name, member.relative_path).as_posix()
+            if member.inline_bytes is not None:
+                archive.writestr(archive_name, member.inline_bytes)
+            else:
+                assert member.source_path is not None
+                archive.write(member.source_path, arcname=archive_name)
+
+    def _export_file_entries(self, prepared: PreparedProjectExport) -> list[ExportFileEntry]:
+        """把就绪快照摊成文件清单条目。
+
+        结构文件（``.json`` / ``.txt`` / ``.md``）与裁剪后的 ``versions.json`` 一律内联：修复与
+        迁移可能改写它们，源项目也可能在清单生成后继续编辑，内联携带快照字节才不会拉到旧内容。
+        其余成员（媒体）与源项目字节一致时按公开媒体白名单分公开或受保护下载，客户端按路径
+        从源项目拉取后校验摘要；与源项目字节不同或源项目里没有的成员内联携带字节。
+        """
+        source_root = self.project_manager.get_project_path(prepared.project_name)
+        entries: list[ExportFileEntry] = []
+        for member in self._iter_snapshot_export_members(
+            prepared.snapshot_dir,
+            project_name=prepared.project_name,
+            scope=prepared.scope,
+        ):
+            if member.is_dir:
+                continue
+            if member.inline_bytes is not None:
+                entries.append(self._inline_entry(member.relative_path, member.inline_bytes, source_path=None))
+                continue
+            assert member.source_path is not None
+            source_relative = member.source_relative_path or member.relative_path
+            snapshot_path = member.source_path
+            inline_source = source_relative if source_relative != member.relative_path else None
+            if snapshot_path.suffix.lower() in _SNAPSHOT_COPY_SUFFIXES:
+                entries.append(
+                    self._inline_entry(member.relative_path, snapshot_path.read_bytes(), source_path=inline_source)
+                )
+                continue
+            source_file = source_root / source_relative
+            if self._member_matches_source(snapshot_path, source_file):
+                entries.append(self._download_entry(member.relative_path, snapshot_path, source_relative))
+                continue
+            fallback = self._find_source_equivalent(source_root, snapshot_path)
+            if fallback is not None:
+                entries.append(self._download_entry(member.relative_path, snapshot_path, fallback))
+                continue
+            entries.append(
+                self._inline_entry(member.relative_path, snapshot_path.read_bytes(), source_path=inline_source)
+            )
+        return entries
+
+    def _download_entry(self, path: str, snapshot_path: Path, source_relative: str) -> ExportFileEntry:
+        """快照成员在源项目里有同字节文件：条目只带下载信息，客户端拉取后按摘要校验。"""
+        public = is_public_media_path(tuple(source_relative.split("/")))
+        return ExportFileEntry(
+            path=path,
+            size=snapshot_path.stat().st_size,
+            sha256=sha256_file(snapshot_path),
+            mode=EXPORT_FILE_MODE_PUBLIC if public else EXPORT_FILE_MODE_PROTECTED,
+            source_path=source_relative if source_relative != path else None,
+        )
+
+    @staticmethod
+    def _member_matches_source(snapshot_path: Path, source_file: Path) -> bool:
+        """快照成员是否与源项目同路径文件字节一致：硬链接共享 inode，复制件保留 mtime 与大小。"""
+        if not source_file.is_file():
+            return False
+        try:
+            if os.path.samefile(snapshot_path, source_file):
+                return True
+        except OSError:
+            pass
+        try:
+            snapshot_stat = snapshot_path.stat()
+            source_stat = source_file.stat()
+        except OSError:
+            return False
+        return snapshot_stat.st_size == source_stat.st_size and snapshot_stat.st_mtime_ns == source_stat.st_mtime_ns
+
+    def _find_source_equivalent(self, source_root: Path, snapshot_path: Path) -> str | None:
+        """在源项目的版本快照桶里找与快照成员同字节的文件。
+
+        导出修复把缺失的正式文件从版本快照物化出来时，正式路径在源项目里没有对应文件，
+        但版本快照仍在源项目里且可经下载端点读取（``versions/`` 下的快照桶属于公开媒体范围）。
+        只对超出内联上限的大媒体做这步查找，避免把整段视频塞进清单。
+        """
+        try:
+            size = snapshot_path.stat().st_size
+        except OSError:
+            return None
+        if size <= _EXPORT_INLINE_LARGE_MEDIA_LIMIT:
+            return None
+        digest = sha256_file(snapshot_path)
+        versions_root = source_root / "versions"
+        if not versions_root.is_dir() or versions_root.is_symlink():
+            return None
+        for current_dir, dirnames, filenames in os.walk(versions_root):
+            dirnames[:] = [name for name in sorted(dirnames) if not name.startswith(".")]
+            for filename in sorted(filenames):
+                if filename.startswith(".") or filename == "versions.json":
+                    continue
+                candidate = Path(current_dir) / filename
+                if candidate.is_symlink():
+                    continue
+                try:
+                    if candidate.stat().st_size != size:
+                        continue
+                    if sha256_file(candidate) == digest:
+                        return candidate.relative_to(source_root).as_posix()
+                except OSError:
+                    continue
+        return None
+
+    @staticmethod
+    def _inline_entry(path: str, content: bytes, *, source_path: str | None) -> ExportFileEntry:
+        compressed = gzip.compress(content, compresslevel=6)
+        if len(compressed) < len(content) * _EXPORT_INLINE_GZIP_MIN_RATIO:
+            encoded = base64.b64encode(compressed).decode("ascii")
+            encoding: str | None = "gzip"
+        else:
+            encoded = base64.b64encode(content).decode("ascii")
+            encoding = None
+        return ExportFileEntry(
+            path=path,
+            size=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+            mode=EXPORT_FILE_MODE_INLINE,
+            source_path=source_path,
+            content_base64=encoded,
+            content_encoding=encoding,
+        )
 
     @staticmethod
     def _current_export_versions(payload: dict[str, Any]) -> tuple[dict[str, Any], frozenset[str]]:
@@ -1244,17 +1631,37 @@ class ProjectArchiveService:
                 source_path = current_path / filename
                 destination_path = destination_dir / filename
                 destination_path.parent.mkdir(parents=True, exist_ok=True)
-                with source_path.open("rb") as source, destination_path.open("wb") as destination:
+                # 大媒体在快照里用硬链接与源共享 inode：导出期只读不写，结构文件（json/文本）才可能被
+                # 修复与迁移就地改写，那些仍按字节复制，免得写穿源项目。链接失败（跨设备等）退回复制。
+                if self._may_hardlink_snapshot_member(source_path) and self._hardlink_or_none(
+                    source_path, destination_path
+                ):
+                    hexdigest = sha256_file(source_path)
+                else:
+                    with source_path.open("rb") as source, destination_path.open("wb") as destination:
 
-                    def _copy_chunk(size: int, source=source, destination=destination) -> bytes:
-                        chunk = source.read(size)
-                        destination.write(chunk)
-                        return chunk
+                        def _copy_chunk(size: int, source=source, destination=destination) -> bytes:
+                            chunk = source.read(size)
+                            destination.write(chunk)
+                            return chunk
 
-                    hexdigest, _size, _content = digest_stream(_copy_chunk)
-                shutil.copystat(source_path, destination_path, follow_symlinks=False)
+                        hexdigest, _size, _content = digest_stream(_copy_chunk)
+                    shutil.copystat(source_path, destination_path, follow_symlinks=False)
                 copied.append(((relative_dir / filename).as_posix(), hexdigest))
         return tuple(copied)
+
+    @staticmethod
+    def _may_hardlink_snapshot_member(path: Path) -> bool:
+        """快照成员是否可安全硬链接到源：只有媒体等修复/迁移不会改写的后缀才可。"""
+        return path.suffix.lower() not in _SNAPSHOT_COPY_SUFFIXES
+
+    @staticmethod
+    def _hardlink_or_none(source_path: Path, destination_path: Path) -> bool:
+        try:
+            os.link(source_path, destination_path)
+        except OSError:
+            return False
+        return True
 
     def _repair_project_tree(self, project_dir: Path) -> ArchiveDiagnostics:
         diagnostics = ArchiveDiagnostics()

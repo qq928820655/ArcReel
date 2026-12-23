@@ -70,6 +70,7 @@ from lib.project.project_change_hints import (
 )
 from lib.project.project_manager import ProjectManager, get_project_manager
 from lib.project.project_migration_guard import assert_project_migration_ok
+from lib.project.public_media import PUBLIC_MEDIA_EXTENSIONS, is_public_media_path
 from lib.script import script_review
 from lib.script.source_loader import (
     ConflictError,
@@ -103,43 +104,17 @@ from server.services.project.script_review import ScriptReviewError, ScriptRevie
 
 router = APIRouter()
 
+_IMAGE_EXTS: tuple[str, ...] = IMAGE_FILE_EXTENSIONS
+
 #: 上传源文时的登记方式：整本源文的文件，或一集自带原文的集。
 SourceUploadRole = Literal["whole_source", "episode"]
 
-_IMAGE_EXTS: tuple[str, ...] = IMAGE_FILE_EXTENSIONS
-
 # 公开端点：前端经 <img src> / <video src> / <audio src> 加载，浏览器原生请求带不了
 # Authorization header。按 ADR 0071「静态媒体维持匿名可读」，公开端点只放行媒体：
-# 路径先经 safe_join 收在根目录内，再须同时满足下方的目录白名单与扩展名白名单。
+# 路径先经 safe_join 收在根目录内，再须同时满足目录白名单与扩展名白名单。
+# 范围定义在 lib.project.public_media（导出清单按同一把尺子分公开/受保护）。
 public_router = APIRouter()
 
-# 公开端点可读的媒体范围，是 ADR 0071「静态媒体」在实现上的唯一定义处。
-# 目录：项目内由生成/上传流程写入、前端以媒体元素直接引用的子目录，含其嵌套子目录
-# （characters/refs、characters/refs_audio、characters/derivatives、products/refs、
-# reference_videos/thumbnails、renders/episode_N/<剪辑时间线> 等，bgm 是项目级 BGM）；versions/ 下只放行这些目录各自的快照桶。
-PUBLIC_MEDIA_DIRS: frozenset[str] = frozenset(
-    {
-        "storyboards",
-        "end_frames",
-        "videos",
-        "reference_videos",
-        "thumbnails",
-        "characters",
-        "scenes",
-        "props",
-        "products",
-        "grids",
-        "audio",
-        "bgm",
-        "renders",
-    }
-)
-PUBLIC_VERSIONS_DIR = "versions"
-# 项目根目录下唯一的媒体文件：风格参考图（仅图片扩展名）
-PUBLIC_ROOT_MEDIA_STEM = "style_reference"
-# 扩展名：仅图片 / 视频 / 音频，不区分大小写；同目录下的 .json 等元数据文件不在其列。
-# 目录名与根文件名区分大小写。
-PUBLIC_MEDIA_EXTENSIONS: frozenset[str] = frozenset({*_IMAGE_EXTS, ".mp4", ".wav", ".mp3", ".m4a"})
 # 公开端点的所有文件响应都禁止浏览器按内容嗅探 MIME
 _PUBLIC_FILE_HEADERS: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
 
@@ -151,21 +126,6 @@ def _regular_file_stat(path: Path) -> os.stat_result | None:
     except (OSError, ValueError):
         return None
     return stat_result if stat.S_ISREG(stat_result.st_mode) else None
-
-
-def is_public_media_path(relative_parts: tuple[str, ...]) -> bool:
-    """项目内相对路径（按段拆分）是否属于公开端点可读的媒体。"""
-    if not relative_parts or any(part.startswith(".") for part in relative_parts):
-        return False
-    name = Path(relative_parts[-1])
-    if name.suffix.lower() not in PUBLIC_MEDIA_EXTENSIONS:
-        return False
-    if len(relative_parts) == 1:
-        return name.stem == PUBLIC_ROOT_MEDIA_STEM and name.suffix.lower() in _IMAGE_EXTS
-    top = relative_parts[0]
-    if top == PUBLIC_VERSIONS_DIR:
-        return len(relative_parts) >= 3 and relative_parts[1] in PUBLIC_MEDIA_DIRS
-    return top in PUBLIC_MEDIA_DIRS
 
 
 def _require_filename(file: UploadFile, _t: Callable[..., str]) -> str:
