@@ -60,6 +60,8 @@ export default {
   'memory_file_load_failed': '获取记忆文件失败',
   'file_view_load_failed': '无法读取文件',
   'memory_file_save_failed': '保存记忆文件失败',
+  'memory_export_failed': '导出记忆失败',
+  'memory_import_failed': '导入记忆失败',
   'file_content_load_failed': '获取文件内容失败',
   'file_replace_failed': '替换文件失败',
   'file_delete_failed': '删除文件失败',

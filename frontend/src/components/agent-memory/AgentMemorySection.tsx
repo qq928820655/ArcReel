@@ -4,6 +4,7 @@ import { settingsSectionPath } from "@/app-routes";
 import { SecondaryRail } from "@/components/shared/master-detail/SecondaryRail";
 import type { AgentMemoryScope } from "@/types/agent-memory";
 
+import { MemoryArchiveActions } from "./MemoryArchiveActions";
 import { MemoryDetail, MemoryLoadState, useMemoryWorkspace } from "./MemoryWorkspace";
 import { MEMORY_FILE_PARAM } from "./memory-files";
 
@@ -22,14 +23,19 @@ export function AgentMemorySection() {
 
   return (
     // 全出血档：二级栏与详情栏各自滚动
-    <div className="flex min-h-0 min-w-0 flex-1 @max-5xl/page:flex-col">
-      <SecondaryRail
-        label={t("agent_memory_files")}
-        groups={[workspace.group]}
-        activeId={workspace.activeId}
-        replace
-      />
-      <MemoryDetail workspace={workspace} layout="pane" />
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="flex items-center justify-end gap-2 border-b border-border px-6 py-3">
+        <MemoryArchiveActions onImported={() => void workspace.reload()} />
+      </div>
+      <div className="flex min-h-0 min-w-0 flex-1 @max-5xl/page:flex-col">
+        <SecondaryRail
+          label={t("agent_memory_files")}
+          groups={[workspace.group]}
+          activeId={workspace.activeId}
+          replace
+        />
+        <MemoryDetail workspace={workspace} layout="pane" />
+      </div>
     </div>
   );
 }

@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, File, Form, Request, UploadFile
 from fastapi.responses import Response
 
 from lib.agent.agent_memory_store import AgentMemoryStore
@@ -22,6 +22,7 @@ from lib.infra.api_errors import BadRequestError, NotFoundError
 from lib.infra.async_thread import run_sync_transaction
 from lib.project.project_manager import get_project_manager
 from server.auth import CurrentUser, CurrentUserInfo
+from server.services import agent_memory_archive
 
 user_router = APIRouter(prefix="/agent/memory")
 project_router = APIRouter(prefix="/projects/{project_name}/agent-memory")
@@ -87,6 +88,44 @@ async def clear_user_memory(user: CurrentUser):
     """清空当前用户的整个记忆目录。"""
     await _run(lambda: _user_store(user), lambda store: store.clear())
     return {"cleared": True}
+
+
+@user_router.get("/export")
+async def export_user_memory(user: CurrentUser):
+    """把当前用户的全部记忆导出成 ZIP，便于换环境或换账号时带走系统规则。"""
+
+    def _export() -> tuple[bytes, str]:
+        memory_dir = get_project_manager().layout.user_memory_dir(user.id)
+        return agent_memory_archive.export_memory(memory_dir)
+
+    data, download_name = await run_sync_transaction(_export)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{download_name}"'},
+    )
+
+
+@user_router.post("/import")
+async def import_user_memory(
+    user: CurrentUser,
+    file: UploadFile = File(...),
+    conflict_policy: str = Form("rename"),
+):
+    """从 ZIP 导入用户记忆，按 ``conflict_policy``（overwrite / skip / rename）处理同名文件。"""
+    data = await file.read()
+    await file.close()
+
+    def _import():
+        memory_dir = get_project_manager().layout.user_memory_dir(user.id)
+        return agent_memory_archive.import_memory(memory_dir, data, conflict_policy=conflict_policy)
+
+    outcome = await run_sync_transaction(_import)
+    return {
+        "written": outcome.written,
+        "skipped": outcome.skipped,
+        "renamed": outcome.renamed,
+    }
 
 
 @project_router.get("")

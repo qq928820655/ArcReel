@@ -316,4 +316,37 @@ describe("AgentMemorySection", () => {
 
     expect(await screen.findByRole("textbox", { name: "MEMORY.md" })).toHaveClass("font-mono");
   });
+
+  it("导出记忆调用导出接口并触发下载", async () => {
+    vi.spyOn(API, "getAgentMemory").mockResolvedValue(overview());
+    const blob = new Blob(["zip"], { type: "application/zip" });
+    const exportMemory = vi.spyOn(API, "exportAgentMemory").mockResolvedValue(blob);
+    renderSection();
+
+    fireEvent.click(await screen.findByRole("button", { name: "导出记忆" }));
+
+    await waitFor(() => expect(exportMemory).toHaveBeenCalledTimes(1));
+  });
+
+  it("导入记忆选文件后按所选策略提交，并重取列表", async () => {
+    const getMemory = vi.spyOn(API, "getAgentMemory").mockResolvedValue(overview());
+    const importMemory = vi.spyOn(API, "importAgentMemory").mockResolvedValue({
+      written: ["tone.md"],
+      skipped: [],
+      renamed: [],
+    });
+    renderSection();
+
+    await screen.findByRole("button", { name: "导入记忆" });
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File(["zip"], "memory.zip", { type: "application/zip" });
+    fireEvent.change(input, { target: { files: [file] } });
+
+    // 冲突对话框出现，默认另存为新文件
+    expect(await screen.findByText("导入用户记忆")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+
+    await waitFor(() => expect(importMemory).toHaveBeenCalledWith(file, "rename"));
+    await waitFor(() => expect(getMemory).toHaveBeenCalledTimes(2));
+  });
 });

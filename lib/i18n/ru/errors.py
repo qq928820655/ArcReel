@@ -759,6 +759,8 @@ MESSAGES = {
     "memory_invalid_filename": "Недопустимое имя файла памяти «{filename}»: разрешены только .md-файлы верхнего уровня",
     "memory_file_not_found": "Файл памяти «{filename}» не существует",
     "memory_file_too_large": "Файл памяти «{filename}» превышает лимит размера (максимум {limit_kib} KiB)",
+    "memory_archive_not_a_zip": "Импортируемый файл не является корректным ZIP-архивом",
+    "memory_import_conflict_policy_invalid": "Неподдерживаемый способ обработки одноимённых файлов: {value}",
     "market_entry_definition_mismatch": "Индекс и определение не совпадают; установка заблокирована",
     "market_entry_definition_changed": "Определение записи изменилось после того, как вы его проверили; откройте подтверждение заново и проверьте ещё раз",
     "market_entry_changed_during_fetch": "Источник маркета обновился во время чтения определения; повторите попытку",

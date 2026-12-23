@@ -199,6 +199,70 @@ class TestClear:
         }
 
 
+class TestUserMemoryArchive:
+    """用户记忆的独立导出/导入：导出成 ZIP，再按冲突策略导回。"""
+
+    def test_export_round_trips_through_import(self, client, demo_data_root):
+        client.put(f"{USER_BASE}/files/tone.md", content=b"calm")
+        client.put(f"{USER_BASE}/files/{INDEX_FILENAME}", content=b"- tone.md\n")
+
+        exported = client.get(f"{USER_BASE}/export")
+        assert exported.status_code == 200
+        assert exported.headers["content-type"] == "application/zip"
+        assert 'filename="agent-memory-' in exported.headers["content-disposition"]
+
+        # 清空后再导回
+        client.post(f"{USER_BASE}/clear")
+        imported = client.post(
+            f"{USER_BASE}/import",
+            data={"conflict_policy": "overwrite"},
+            files={"file": ("memory.zip", exported.content, "application/zip")},
+        )
+        assert imported.status_code == 200
+        assert sorted(imported.json()["written"]) == sorted([INDEX_FILENAME, "tone.md"])
+
+        directory = DataRootLayout(demo_data_root).user_memory_dir("default")
+        assert (directory / "tone.md").read_bytes() == b"calm"
+
+    def test_import_skip_keeps_existing(self, client, demo_data_root):
+        client.put(f"{USER_BASE}/files/tone.md", content=b"original")
+        exported = client.get(f"{USER_BASE}/export").content
+
+        response = client.post(
+            f"{USER_BASE}/import",
+            data={"conflict_policy": "skip"},
+            files={"file": ("memory.zip", exported, "application/zip")},
+        )
+        assert response.status_code == 200
+        assert response.json()["skipped"] == ["tone.md"]
+        directory = DataRootLayout(demo_data_root).user_memory_dir("default")
+        assert (directory / "tone.md").read_bytes() == b"original"
+
+    def test_import_rename_saves_alongside(self, client, demo_data_root):
+        client.put(f"{USER_BASE}/files/tone.md", content=b"original")
+        exported = client.get(f"{USER_BASE}/export").content
+
+        response = client.post(
+            f"{USER_BASE}/import",
+            data={"conflict_policy": "rename"},
+            files={"file": ("memory.zip", exported, "application/zip")},
+        )
+        assert response.status_code == 200
+        renamed = response.json()["renamed"]
+        assert renamed == [{"from": "tone.md", "to": "tone (1).md"}]
+        directory = DataRootLayout(demo_data_root).user_memory_dir("default")
+        assert (directory / "tone.md").read_bytes() == b"original"
+        assert (directory / "tone (1).md").read_bytes() == b"original"
+
+    def test_import_rejects_non_zip(self, client):
+        response = client.post(
+            f"{USER_BASE}/import",
+            data={"conflict_policy": "rename"},
+            files={"file": ("bad.zip", b"not a zip", "application/zip")},
+        )
+        assert response.status_code == 400
+
+
 class TestProjectScoping:
     def test_unknown_project_is_404(self, client):
         assert client.get("/api/v1/projects/absent/agent-memory").status_code == 404

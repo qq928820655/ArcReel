@@ -37,3 +37,13 @@ export interface AgentMemoryOverview {
 
 /** 记忆的归属层级：两级只换请求路径与文案。 */
 export type AgentMemoryScope = { level: "user" } | { level: "project"; projectName: string };
+
+/** 导入用户记忆时同名文件的处理方式。 */
+export type MemoryImportConflictPolicy = "overwrite" | "skip" | "rename";
+
+/** 导入用户记忆的落点：写入了哪些、跳过了哪些、重命名了哪些。 */
+export interface MemoryImportResult {
+  written: string[];
+  skipped: string[];
+  renamed: { from: string; to: string }[];
+}

@@ -60,6 +60,8 @@ export default {
   'memory_file_load_failed': 'Không tải được tệp bộ nhớ',
   'file_view_load_failed': 'Không tải được tệp',
   'memory_file_save_failed': 'Không lưu được tệp bộ nhớ',
+  'memory_export_failed': 'Không xuất được bộ nhớ',
+  'memory_import_failed': 'Không nhập được bộ nhớ',
   'file_content_load_failed': 'Không tải được nội dung tệp',
   'file_replace_failed': 'Không thay thế được tệp',
   'file_delete_failed': 'Không xóa được tệp',

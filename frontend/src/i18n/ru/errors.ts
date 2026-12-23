@@ -60,6 +60,8 @@ export default {
   'memory_file_load_failed': 'Не удалось загрузить файл памяти',
   'file_view_load_failed': 'Не удалось загрузить файл',
   'memory_file_save_failed': 'Не удалось сохранить файл памяти',
+  'memory_export_failed': 'Не удалось экспортировать память',
+  'memory_import_failed': 'Не удалось импортировать память',
   'file_content_load_failed': 'Не удалось загрузить содержимое файла',
   'file_replace_failed': 'Не удалось заменить файл',
   'file_delete_failed': 'Не удалось удалить файл',
