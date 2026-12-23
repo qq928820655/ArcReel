@@ -405,7 +405,7 @@ export function AssetImageViewer({
             </div>
           </DialogBody>
 
-          <DialogFooter className="flex-col items-stretch">
+          <DialogFooter className="flex-col flex-nowrap items-stretch">
             {/* 资产图信息：分辨率来自图片本身，大小与时间来自这一版的版本记录 */}
             <dl className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-subtle-foreground">
               {naturalSize && (
