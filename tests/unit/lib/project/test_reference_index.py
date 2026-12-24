@@ -243,3 +243,30 @@ def test_reference_of_accepts_equivalent_relative_spellings(tmp_path: Path) -> N
     # 越界与点段路径不被规范化成项目内的真文件，按基础设施隐藏。
     assert index.reference_of("../characters/Hero.png").role is FileRole.INFRASTRUCTURE
     assert index.reference_of("characters/../characters/Hero.png").role is FileRole.INFRASTRUCTURE
+
+
+def test_build_reuses_cached_index_until_project_files_change(tmp_path: Path) -> None:
+    """项目文件未变时复用同一份索引；任何影响索引的文件变动都会让签名失效并重建。"""
+    _write(tmp_path / "project.json", {"title": "demo"})
+    _write(tmp_path / "characters" / "Hero.png", "png")
+
+    first = ReferenceIndex.build(tmp_path)
+    second = ReferenceIndex.build(tmp_path)
+    assert second is first
+
+    (tmp_path / "characters" / "Hero.png").write_text("changed-size", encoding="utf-8")
+    rebuilt = ReferenceIndex.build(tmp_path)
+    assert rebuilt is not first
+
+    _write(tmp_path / "scripts" / "episode_1.json", {"segments": []})
+    after_script = ReferenceIndex.build(tmp_path)
+    assert after_script is not rebuilt
+
+
+def test_reset_cache_for_tests_clears_cached_index(tmp_path: Path) -> None:
+    _write(tmp_path / "project.json", {"title": "demo"})
+    first = ReferenceIndex.build(tmp_path)
+
+    ReferenceIndex.reset_cache_for_tests()
+
+    assert ReferenceIndex.build(tmp_path) is not first

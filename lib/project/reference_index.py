@@ -19,11 +19,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
+import threading
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, ClassVar
 
 from lib.agent.agent_memory_paths import ARCREEL_DIRNAME, MEMORY_DIRNAME
 from lib.artifacts.artifact_manifest import ArtifactKind, ProjectArtifactManifestAdapter
@@ -180,13 +183,58 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+#: 构建索引时读取的项目目录条目签名：相对路径、大小、mtime、是否符号链接。
+#: 索引只依赖 ``project.json``、账本里列的剧本、``versions/versions.json``、产物清单与宫格记录，
+#: 以及磁盘上目录项的实际名称（大小写与 Unicode 规范化）；把这些全量纳入签名后，任何会影响
+#: 索引结果的改动都会让签名变化，缓存据此失效。运行时目录（``.arcreel`` / ``.claude`` /
+#: ``.cache`` / ``renders``）与索引无关，不参与签名。
+_INDEX_SIGNATURE_SKIP_DIRS = frozenset({".arcreel", ".claude", ".cache", "node_modules", "renders"})
+_INDEX_CACHE_TTL_SECONDS = 600.0
+_INDEX_CACHE_LIMIT = 8
+
+
+def _index_signature(project_dir: Path) -> tuple[tuple[str, int, int, bool], ...]:
+    """影响引用索引结果的项目文件元数据快照；不读内容，只读元数据。"""
+    entries: list[tuple[str, int, int, bool]] = []
+    for current_dir, dirnames, filenames in os.walk(project_dir):
+        current_path = Path(current_dir)
+        relative_dir = current_path.relative_to(project_dir)
+        if relative_dir == Path("."):
+            dirnames[:] = [name for name in dirnames if name not in _INDEX_SIGNATURE_SKIP_DIRS]
+        dirnames.sort()
+        for name in dirnames:
+            child = current_path / name
+            try:
+                info = child.lstat()
+            except OSError:
+                continue
+            rel = (relative_dir / name).as_posix()
+            entries.append((rel + "/", info.st_size, info.st_mtime_ns, stat.S_ISLNK(info.st_mode)))
+        for name in sorted(filenames):
+            child = current_path / name
+            try:
+                info = child.lstat()
+            except OSError:
+                continue
+            rel = (relative_dir / name).as_posix()
+            entries.append((rel, info.st_size, info.st_mtime_ns, stat.S_ISLNK(info.st_mode)))
+    return tuple(entries)
+
+
 class ReferenceIndex:
     """一个项目的引用快照：:meth:`role_of` 对任意项目内相对路径给出角色，:meth:`contains_resource` 判资源是否仍在。"""
+
+    #: 进程级缓存：文件视图每次列目录、删除判定、生成目标复核都会重建索引，大项目实测单次 2s+。
+    #: 键为项目目录的解析路径，按项目文件元数据签名失效；签名一致即复用同一份只读快照。
+    _cache: ClassVar[dict[str, tuple[tuple[tuple[str, int, int, bool], ...], float, ReferenceIndex]]] = {}
+    _cache_lock: ClassVar[threading.Lock] = threading.Lock()
+    _cache_order: ClassVar[list[str]] = []
 
     def __init__(self, project_dir: Path) -> None:
         self._project_dir = project_dir
         #: 目录 → {名称: (条目路径, 是否符号链接)}：路径规范化逐段查表，符号链接判定随列举一并缓存。
         self._directory_entries: dict[Path, dict[str, tuple[Path, bool]]] = {}
+        self._directory_entries_lock = threading.Lock()
         self._refs: dict[str, FileReference] = {}
         self._resources: set[tuple[str, str]] = set()
         self._item_episodes: dict[str, int] = {}
@@ -195,7 +243,27 @@ class ReferenceIndex:
 
     @classmethod
     def build(cls, project_dir: Path) -> ReferenceIndex:
-        """读取项目数据构建索引。项目数据损坏时照常抛出：宁可拒绝，不把在用文件误判为未引用。"""
+        """读取项目数据构建索引（按项目文件签名缓存）。项目数据损坏时照常抛出：宁可拒绝，不把在用文件误判为未引用。"""
+        cache_key = str(project_dir.resolve())
+        signature = _index_signature(project_dir)
+        now = time.monotonic()
+        with cls._cache_lock:
+            cached = cls._cache.get(cache_key)
+            if cached is not None and cached[0] == signature and now - cached[1] <= _INDEX_CACHE_TTL_SECONDS:
+                return cached[2]
+        index = cls._build_uncached(project_dir)
+        with cls._cache_lock:
+            cls._cache[cache_key] = (signature, now, index)
+            if cache_key in cls._cache_order:
+                cls._cache_order.remove(cache_key)
+            cls._cache_order.append(cache_key)
+            while len(cls._cache_order) > _INDEX_CACHE_LIMIT:
+                stale_key = cls._cache_order.pop(0)
+                cls._cache.pop(stale_key, None)
+        return index
+
+    @classmethod
+    def _build_uncached(cls, project_dir: Path) -> ReferenceIndex:
         index = cls(project_dir)
         project = _read_json(project_dir / "project.json") or {}
         index._mark("project.json", FileRole.STRUCTURE, _PROJECT)
@@ -207,6 +275,13 @@ class ReferenceIndex:
         index._index_versions(project_dir)
         index._index_grid_records(project_dir)
         return index
+
+    @classmethod
+    def reset_cache_for_tests(cls) -> None:
+        """测试隔离用：清空进程级索引缓存，不改变生产行为。"""
+        with cls._cache_lock:
+            cls._cache.clear()
+            cls._cache_order.clear()
 
     # ------------------------------------------------------------------ 查询
 
@@ -268,9 +343,12 @@ class ReferenceIndex:
             for part in normalized.split("/"):
                 entries = self._directory_entries.get(directory)
                 if entries is None:
-                    entries = self._directory_entries[directory] = {
-                        entry.name: (entry, entry.is_symlink()) for entry in directory.iterdir()
-                    }
+                    with self._directory_entries_lock:
+                        entries = self._directory_entries.get(directory)
+                        if entries is None:
+                            entries = self._directory_entries[directory] = {
+                                entry.name: (entry, entry.is_symlink()) for entry in directory.iterdir()
+                            }
                 found = entries.get(part)
                 if found is None:
                     candidate = directory / part
