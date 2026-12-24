@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import gzip
 import hashlib
@@ -13,7 +14,9 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import zipfile
+from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, nullcontext
@@ -302,6 +305,7 @@ class PreparedProjectExport:
     snapshot_dir: Path
     manifest: dict[str, Any]
     download_name: str
+    diagnostics: ArchiveDiagnostics
     _cleaned: bool = field(default=False, init=False, repr=False)
 
     def cleanup(self) -> None:
@@ -310,6 +314,74 @@ class PreparedProjectExport:
             return
         self._cleaned = True
         self.temp_dir.cleanup()
+
+
+#: 导出 token 签发时预备好的快照，供随后的下载请求直接消费：签发要跑一遍诊断，下载再跑一遍
+#: 同样的快照准备，大项目等于做两遍（实测 62s + 62s）。这里把就绪快照按不透明标识暂存，
+#: 下载端点验证 token 后取走；未取走的条目按 TTL 与数量上限回收，进程退出时全部清理。
+_EXPORT_SNAPSHOT_TTL_SECONDS = 10 * 60
+_EXPORT_SNAPSHOT_LIMIT = 8
+_export_snapshots: OrderedDict[str, tuple[PreparedProjectExport, float]] = OrderedDict()
+_export_snapshots_lock = threading.Lock()
+
+
+def _purge_expired_export_snapshots_locked(now: float) -> list[PreparedProjectExport]:
+    expired = [snapshot_id for snapshot_id, (_prepared, expires_at) in _export_snapshots.items() if expires_at <= now]
+    return [_export_snapshots.pop(snapshot_id)[0] for snapshot_id in expired]
+
+
+def stash_export_snapshot(
+    prepared: PreparedProjectExport,
+    *,
+    ttl_seconds: float = _EXPORT_SNAPSHOT_TTL_SECONDS,
+) -> str:
+    """暂存就绪的导出快照，返回下载 token 携带的句柄；超出上限或已过期的条目在这里回收。"""
+    snapshot_id = secrets.token_urlsafe(24)
+    now = time.monotonic()
+    evicted: list[PreparedProjectExport] = []
+    with _export_snapshots_lock:
+        evicted.extend(_purge_expired_export_snapshots_locked(now))
+        while len(_export_snapshots) >= _EXPORT_SNAPSHOT_LIMIT:
+            _old_id, (old_prepared, _expires_at) = _export_snapshots.popitem(last=False)
+            evicted.append(old_prepared)
+        _export_snapshots[snapshot_id] = (prepared, now + ttl_seconds)
+    for stale in evicted:
+        stale.cleanup()
+    return snapshot_id
+
+
+def take_export_snapshot(
+    snapshot_id: str,
+    *,
+    project_name: str,
+    scope: str,
+) -> PreparedProjectExport | None:
+    """取走暂存的快照；标识不存在、已过期或与本次请求的项目/范围不符时返回 ``None``。"""
+    now = time.monotonic()
+    evicted: list[PreparedProjectExport] = []
+    taken: PreparedProjectExport | None = None
+    with _export_snapshots_lock:
+        evicted.extend(_purge_expired_export_snapshots_locked(now))
+        entry = _export_snapshots.get(snapshot_id)
+        if entry is not None:
+            prepared, _expires_at = entry
+            if prepared.project_name == project_name and prepared.scope == scope:
+                taken = _export_snapshots.pop(snapshot_id)[0]
+    for stale in evicted:
+        stale.cleanup()
+    return taken
+
+
+def reset_export_snapshots_for_tests() -> None:
+    """清空暂存快照并回收临时目录：测试隔离与进程退出共用。"""
+    with _export_snapshots_lock:
+        snapshots = [prepared for prepared, _expires_at in _export_snapshots.values()]
+        _export_snapshots.clear()
+    for prepared in snapshots:
+        prepared.cleanup()
+
+
+atexit.register(reset_export_snapshots_for_tests)
 
 
 #: 导出清单里条目的三种来源：公开媒体端点免认证直取、受保护 API 带 Bearer 取、内联随清单携带字节。
@@ -678,7 +750,7 @@ class ProjectArchiveService:
         if not self.project_manager.project_exists(project_name):
             raise FileNotFoundError(f"项目 '{project_name}' 不存在或未初始化")
 
-        temp_dir, snapshot_dir, manifest, _ = self._prepare_export_snapshot(project_name, scope=scope)
+        temp_dir, snapshot_dir, manifest, diagnostics = self._prepare_export_snapshot(project_name, scope=scope)
         try:
             archived_links = self._archived_links(project_name, snapshot_dir, scope)
             if archived_links:
@@ -694,6 +766,7 @@ class ProjectArchiveService:
             snapshot_dir=snapshot_dir,
             manifest=manifest,
             download_name=download_name,
+            diagnostics=diagnostics,
         )
 
     def prepare_export_file_manifest(

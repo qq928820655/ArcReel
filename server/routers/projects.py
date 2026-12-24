@@ -133,6 +133,8 @@ from server.services.project.project_archive import (
     ProjectArchiveValidationError,
     import_recommendations_on,
     provider_asset_link_archive_on,
+    stash_export_snapshot,
+    take_export_snapshot,
 )
 from server.services.project.project_cover import resolve_project_cover
 from server.services.project.project_retirement import restore_retired_project, retire_project_on, retiring_project
@@ -517,30 +519,52 @@ async def create_export_token(
     archive_service: ArchiveServiceDep,
     scope: str = Query("full"),
 ):
-    """签发短时效下载 token，用于浏览器原生下载认证。"""
+    """签发短时效下载 token，用于浏览器原生下载认证。
+
+    签发前预备好的导出快照随 token 句柄暂存，下载端点直接消费它，同一份快照只做一遍。
+    """
+    if scope not in ("full", "current"):
+        raise HTTPException(status_code=422, detail=_t("scope_invalid"))
+
+    prepared_box: list[Any] = []
+
+    def _prepare() -> Any:
+        if not get_project_manager().project_exists(name):
+            raise HTTPException(status_code=404, detail=_t("project_not_found", name=name))
+        prepared = archive_service.prepare_project_export(name, scope=scope)
+        prepared_box.append(prepared)
+        return prepared
+
     try:
-        if scope not in ("full", "current"):
-            raise HTTPException(status_code=422, detail=_t("scope_invalid"))
-
-        def _sync():
-            if not get_project_manager().project_exists(name):
-                raise HTTPException(status_code=404, detail=_t("project_not_found", name=name))
-            return archive_service.get_export_diagnostics(name, scope=scope, translate=_t)
-
         async with archive_service.export_materials_held(name, scope=scope):
-            diagnostics = await asyncio.to_thread(_sync)
-        username = current_user.sub
-        download_token = create_download_token(username, name)
-        return {
-            "download_token": download_token,
-            "expires_in": DOWNLOAD_TOKEN_EXPIRY_SECONDS,
-            "diagnostics": diagnostics,
-        }
+            prepared = await run_sync_transaction(_prepare)
     except (HTTPException, ApiError):
         raise
     except Exception as exc:
         logger.exception("请求处理失败")
         raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
+    except BaseException:
+        # 取消：线程已跑完并拿到快照，返回路径不会执行，在这里回收。
+        for pending in prepared_box:
+            pending.cleanup()
+        raise
+    snapshot_id: str | None = None
+    try:
+        diagnostics = prepared.diagnostics.to_export_payload(_t)
+        snapshot_id = stash_export_snapshot(prepared)
+        download_token = create_download_token(current_user.sub, name, export_snapshot=snapshot_id)
+    except BaseException:
+        if snapshot_id is not None:
+            pending = take_export_snapshot(snapshot_id, project_name=name, scope=scope)
+            if pending is not None:
+                pending.cleanup()
+        prepared.cleanup()
+        raise
+    return {
+        "download_token": download_token,
+        "expires_in": DOWNLOAD_TOKEN_EXPIRY_SECONDS,
+        "diagnostics": diagnostics,
+    }
 
 
 @router.post("/projects/{name}/export/manifest")
@@ -602,7 +626,7 @@ async def export_project_archive(
     import jwt as pyjwt
 
     try:
-        verify_download_token(download_token, name)
+        payload: Any = verify_download_token(download_token, name)
     except pyjwt.ExpiredSignatureError as exc:
         raise HTTPException(status_code=401, detail=_t("download_expired")) from exc
     except ValueError as exc:
@@ -610,30 +634,37 @@ async def export_project_archive(
     except pyjwt.InvalidTokenError as exc:
         raise HTTPException(status_code=401, detail=_t("download_token_invalid")) from exc
 
-    prepared_box: list[Any] = []
+    snapshot_id = payload.get("export_snapshot") if isinstance(payload, dict) else None
+    if isinstance(snapshot_id, str) and snapshot_id:
+        prepared = take_export_snapshot(snapshot_id, project_name=name, scope=scope)
+    else:
+        prepared = None
 
-    def _prepare() -> Any:
-        prepared = archive_service.prepare_project_export(name, scope=scope)
-        prepared_box.append(prepared)
-        return prepared
+    if prepared is None:
+        prepared_box: list[Any] = []
 
-    try:
-        # 归档带远端图片的真实内容：先取回被清理的工作文件，快照准备期间登记使用。
-        # 快照准备是同步的，期间被取消时等线程跑完再传播，未交付的快照在这里回收。
-        async with archive_service.export_materials_held(name, scope=scope):
-            prepared = await run_sync_transaction(_prepare)
-    except FileNotFoundError as exc:
-        raise NotFoundError("project_not_found", name=name) from exc
-    except (HTTPException, ApiError):
-        raise
-    except Exception as exc:
-        logger.exception("请求处理失败")
-        raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
-    except BaseException:
-        # 取消：线程已跑完并拿到快照，返回路径不会执行，在这里回收。
-        for pending in prepared_box:
-            pending.cleanup()
-        raise
+        def _prepare() -> Any:
+            prepared = archive_service.prepare_project_export(name, scope=scope)
+            prepared_box.append(prepared)
+            return prepared
+
+        try:
+            # 归档带远端图片的真实内容：先取回被清理的工作文件，快照准备期间登记使用。
+            # 快照准备是同步的，期间被取消时等线程跑完再传播，未交付的快照在这里回收。
+            async with archive_service.export_materials_held(name, scope=scope):
+                prepared = await run_sync_transaction(_prepare)
+        except FileNotFoundError as exc:
+            raise NotFoundError("project_not_found", name=name) from exc
+        except (HTTPException, ApiError):
+            raise
+        except Exception as exc:
+            logger.exception("请求处理失败")
+            raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
+        except BaseException:
+            # 取消：线程已跑完并拿到快照，返回路径不会执行，在这里回收。
+            for pending in prepared_box:
+                pending.cleanup()
+            raise
     try:
         # 就绪快照不再依赖工作文件租约：快照成员已落定（媒体硬链接共享 inode，结构文件按字节复制）。
         # ZIP 边打边发，不经磁盘临时文件；响应读完或断开后由生成器的 finally 清理快照。

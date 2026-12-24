@@ -215,16 +215,22 @@ def verify_token(token: str) -> dict | None:
 DOWNLOAD_TOKEN_EXPIRY_SECONDS = 24 * 60 * 60  # 24 小时
 
 
-def create_download_token(username: str, project_name: str) -> str:
-    """签发短时效下载 token，用于浏览器原生下载认证"""
+def create_download_token(username: str, project_name: str, *, export_snapshot: str | None = None) -> str:
+    """签发短时效下载 token，用于浏览器原生下载认证
+
+    ``export_snapshot`` 是签发前预备好的导出快照句柄，随 token 交给下载端点消费，
+    免得下载时把同一份快照准备再做一遍。
+    """
     now = time.time()
-    payload = {
+    payload: dict[str, object] = {
         "sub": username,
         "project": project_name,
         "purpose": "download",
         "iat": now,
         "exp": now + DOWNLOAD_TOKEN_EXPIRY_SECONDS,
     }
+    if export_snapshot is not None:
+        payload["export_snapshot"] = export_snapshot
     return jwt.encode(payload, get_token_secret(), algorithm="HS256")
 
 

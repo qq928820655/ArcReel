@@ -460,3 +460,122 @@ async def test_export_cancelled_while_preparing_leaves_no_snapshot(tmp_path, mon
         await task
 
     assert cleaned.is_set()
+
+
+def test_export_token_hands_snapshot_to_download_without_preparing_twice(tmp_path, monkeypatch):
+    """签发 token 时预备好的快照由下载端点直接消费：同一份快照只准备一遍。"""
+    from server.services.project import project_archive
+    from server.services.project.project_archive import ProjectArchiveService
+
+    pm = ProjectManager(tmp_path / "projects")
+    _create_demo_project(pm)
+    client = _client(monkeypatch, pm)
+    prepare_calls: list[tuple[str, str]] = []
+    original_prepare = ProjectArchiveService.prepare_project_export
+
+    def counting_prepare(self, project_name, *, scope="full"):
+        prepare_calls.append((project_name, scope))
+        return original_prepare(self, project_name, scope=scope)
+
+    monkeypatch.setattr(ProjectArchiveService, "prepare_project_export", counting_prepare)
+    diagnostics_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        ProjectArchiveService,
+        "get_export_diagnostics",
+        lambda self, project_name, *, scope="full", translate=None: diagnostics_calls.append((project_name, scope)),
+    )
+
+    with client:
+        token_response = client.post(
+            "/api/v1/projects/demo/export/token?scope=current",
+            headers={"Authorization": f"Bearer {create_token('admin')}"},
+        )
+        assert token_response.status_code == 200
+        download_token = token_response.json()["download_token"]
+        export_response = client.get(
+            f"/api/v1/projects/demo/export?download_token={download_token}&scope=current",
+        )
+
+    assert export_response.status_code == 200
+    assert prepare_calls == [("demo", "current")]
+    assert diagnostics_calls == []
+    assert not list(tmp_path.rglob("arcreel-export-*"))
+    assert not project_archive._export_snapshots
+
+
+def test_export_download_without_snapshot_handle_prepares_its_own(tmp_path, monkeypatch):
+    """没有随 token 带来快照句柄（旧 token 或直接签发）时，下载端点自行准备快照。"""
+    from server.services.project.project_archive import ProjectArchiveService
+
+    pm = ProjectManager(tmp_path / "projects")
+    _create_demo_project(pm)
+    client = _client(monkeypatch, pm)
+    prepare_calls: list[str] = []
+    original_prepare = ProjectArchiveService.prepare_project_export
+
+    def counting_prepare(self, project_name, *, scope="full"):
+        prepare_calls.append(project_name)
+        return original_prepare(self, project_name, scope=scope)
+
+    monkeypatch.setattr(ProjectArchiveService, "prepare_project_export", counting_prepare)
+    download_token = create_download_token("admin", "demo")
+    with client:
+        response = client.get(f"/api/v1/projects/demo/export?download_token={download_token}")
+
+    assert response.status_code == 200
+    assert prepare_calls == ["demo"]
+
+
+def test_stashed_snapshot_handle_is_bound_to_project_and_scope(tmp_path):
+    """暂存快照句柄与项目/范围绑定：取走时对不上就返回 None，并回收过期条目。"""
+
+    from server.services.project import project_archive
+    from server.services.project.project_archive import (
+        PreparedProjectExport,
+        reset_export_snapshots_for_tests,
+        stash_export_snapshot,
+        take_export_snapshot,
+    )
+
+    cleaned: list[str] = []
+
+    class _TempDir:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def cleanup(self) -> None:
+            cleaned.append(self.name)
+
+    def make_prepared(name: str, scope: str) -> PreparedProjectExport:
+        return PreparedProjectExport(
+            project_name=name,
+            scope=scope,
+            temp_dir=_TempDir(f"{name}-{scope}"),
+            snapshot_dir=Path("/tmp"),
+            manifest={},
+            download_name=f"{name}.zip",
+            diagnostics=project_archive.ArchiveDiagnostics(),
+        )
+
+    reset_export_snapshots_for_tests()
+    try:
+        snapshot_id = stash_export_snapshot(make_prepared("demo", "full"), ttl_seconds=60)
+        assert take_export_snapshot(snapshot_id, project_name="other", scope="full") is None
+        assert take_export_snapshot(snapshot_id, project_name="demo", scope="current") is None
+        taken = take_export_snapshot(snapshot_id, project_name="demo", scope="full")
+        assert taken is not None
+        assert take_export_snapshot(snapshot_id, project_name="demo", scope="full") is None
+        taken.cleanup()
+
+        expired_id = stash_export_snapshot(make_prepared("demo", "full"), ttl_seconds=-1)
+        assert take_export_snapshot(expired_id, project_name="demo", scope="full") is None
+        assert cleaned.count("demo-full") == 2
+        assert not project_archive._export_snapshots
+
+        ids = [stash_export_snapshot(make_prepared("demo", "full"), ttl_seconds=60) for _ in range(9)]
+        assert len(project_archive._export_snapshots) == project_archive._EXPORT_SNAPSHOT_LIMIT
+        assert ids[0] not in project_archive._export_snapshots
+        assert cleaned.count("demo-full") >= 2
+    finally:
+        reset_export_snapshots_for_tests()
+    assert not project_archive._export_snapshots
