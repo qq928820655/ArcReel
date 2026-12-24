@@ -6,11 +6,14 @@ import base64
 import gzip
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 
 import pytest
 
 from lib.agent.agent_memory_paths import project_memory_dir
+from lib.artifacts.artifact_manifest import MANIFEST_FILENAME
 from lib.project.project_manager import ProjectManager
 from server.services.project.project_archive import (
     EXPORT_FILE_MODE_INLINE,
@@ -258,3 +261,213 @@ def test_manifest_media_classification_matches_public_whitelist(tmp_path, relati
     manifest = ProjectArchiveService(pm).prepare_export_file_manifest("demo", scope="full")
     entry = _entry(list(manifest.entries), relative)
     assert entry.mode == (EXPORT_FILE_MODE_PUBLIC if expected else EXPORT_FILE_MODE_PROTECTED)
+
+
+def _aged_media(path: Path, payload: bytes, *, age_seconds: int = 3600) -> Path:
+    """写媒体并把 mtime 拨到过去：刚写的文件不入摘要缓存，观察种子行为要先让它「老」。"""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    aged = time.time_ns() - age_seconds * 1_000_000_000
+    os.utime(path, ns=(aged, aged))
+    return path
+
+
+def _seed_manifest_facts(project_dir: Path, facts: dict[str, dict[str, object]]) -> None:
+    """写一份最小产物清单内容事实，供导出种子读取。"""
+
+    payload = {
+        "entries": dict(facts),
+        "hash_algorithm": "sha256-v1",
+        "schema_version": 1,
+    }
+    manifest_path = project_dir / MANIFEST_FILENAME
+    manifest_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    aged = time.time_ns() - 1800 * 1_000_000_000
+    os.utime(manifest_path, ns=(aged, aged))
+
+
+class TestExportDigestSeed:
+    def test_manifest_content_facts_are_seeded_when_stat_matches_and_not_racy(self, tmp_path):
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        media = _aged_media(project_dir / "videos" / "scene_E1S01.mp4", b"mp4")
+        digest = hashlib.sha256(b"mp4").hexdigest()
+        stat = media.stat()
+        _seed_manifest_facts(
+            project_dir,
+            {
+                "artifact-key-v1:WyJlcGlzb2RlLXZpZGVvIiwxLCJFMVMwMSJd": {
+                    "artifact_path": "videos/scene_E1S01.mp4",
+                    "basis_digest": "sha256-v1:" + "a" * 64,
+                    "content_digest": digest,
+                    "content_size": stat.st_size,
+                    "content_mtime_ns": stat.st_mtime_ns,
+                }
+            },
+        )
+        service = ProjectArchiveService(pm)
+
+        service._seed_recorded_digests(project_dir)
+
+        from lib.infra.content_digest import cached_file_digest
+
+        assert cached_file_digest(stat) == digest
+
+    def test_manifest_fact_with_changed_stat_is_not_seeded(self, tmp_path):
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        media = _aged_media(project_dir / "videos" / "scene_E1S01.mp4", b"mp4")
+        stat = media.stat()
+        _seed_manifest_facts(
+            project_dir,
+            {
+                "artifact-key-v1:WyJlcGlzb2RlLXZpZGVvIiwxLCJFMVMwMSJd": {
+                    "artifact_path": "videos/scene_E1S01.mp4",
+                    "basis_digest": "sha256-v1:" + "a" * 64,
+                    "content_digest": hashlib.sha256(b"old").hexdigest(),
+                    "content_size": stat.st_size + 1,
+                    "content_mtime_ns": stat.st_mtime_ns,
+                }
+            },
+        )
+        service = ProjectArchiveService(pm)
+
+        service._seed_recorded_digests(project_dir)
+
+        from lib.infra.content_digest import cached_file_digest
+
+        assert cached_file_digest(stat) is None
+
+    def test_racy_manifest_fact_is_not_seeded(self, tmp_path):
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        media = _aged_media(project_dir / "videos" / "scene_E1S01.mp4", b"mp4")
+        stat = media.stat()
+        _seed_manifest_facts(
+            project_dir,
+            {
+                "artifact-key-v1:WyJlcGlzb2RlLXZpZGVvIiwxLCJFMVMwMSJd": {
+                    "artifact_path": "videos/scene_E1S01.mp4",
+                    "basis_digest": "sha256-v1:" + "a" * 64,
+                    "content_digest": hashlib.sha256(b"mp4").hexdigest(),
+                    "content_size": stat.st_size,
+                    "content_mtime_ns": stat.st_mtime_ns,
+                }
+            },
+        )
+        manifest_path = project_dir / MANIFEST_FILENAME
+        os.utime(manifest_path, ns=(stat.st_mtime_ns - 1, stat.st_mtime_ns - 1))
+        service = ProjectArchiveService(pm)
+
+        service._seed_recorded_digests(project_dir)
+
+        from lib.infra.content_digest import cached_file_digest
+
+        assert cached_file_digest(stat) is None
+
+    def test_version_record_digest_is_seeded_and_remote_record_is_not(self, tmp_path):
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        snapshot = _aged_media(project_dir / "versions" / "videos" / "E1S01_v1.mp4", b"clip-v1")
+        remote_snapshot = _aged_media(project_dir / "versions" / "videos" / "E1S01_v2.mp4", b"clip-v2")
+        touched_snapshot = _aged_media(project_dir / "versions" / "videos" / "E1S01_v3.mp4", b"clip-v3")
+        _write_json(
+            project_dir / "versions" / "versions.json",
+            {
+                "videos": {
+                    "E1S01": {
+                        "current_version": 1,
+                        "versions": [
+                            {
+                                "version": 1,
+                                "file": "versions/videos/E1S01_v1.mp4",
+                                "prompt": "p1",
+                                "content_digest": hashlib.sha256(b"clip-v1").hexdigest(),
+                            },
+                            {
+                                "version": 2,
+                                "file": "versions/videos/E1S01_v2.mp4",
+                                "prompt": "p2",
+                                "content_digest": hashlib.sha256(b"clip-v2").hexdigest(),
+                                "storage": {"kind": "object_storage", "connection_id": 1, "bucket": "b", "key": "k"},
+                            },
+                            {
+                                "version": 3,
+                                "file": "versions/videos/E1S01_v3.mp4",
+                                "prompt": "p3",
+                                "content_digest": hashlib.sha256(b"clip-v3").hexdigest(),
+                            },
+                        ],
+                    }
+                }
+            },
+        )
+        versions_mtime = (project_dir / "versions" / "versions.json").stat().st_mtime_ns
+        os.utime(touched_snapshot, ns=(versions_mtime + 1_000_000, versions_mtime + 1_000_000))
+        service = ProjectArchiveService(pm)
+
+        service._seed_recorded_digests(project_dir)
+
+        from lib.infra.content_digest import cached_file_digest
+
+        assert cached_file_digest(snapshot.stat()) == hashlib.sha256(b"clip-v1").hexdigest()
+        assert cached_file_digest(remote_snapshot.stat()) is None
+        assert cached_file_digest(touched_snapshot.stat()) is None
+
+    def test_seeding_does_not_change_export_manifest_bytes(self, tmp_path):
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        media = _aged_media(project_dir / "videos" / "scene_E1S01.mp4", b"mp4")
+        stat = media.stat()
+        _seed_manifest_facts(
+            project_dir,
+            {
+                "artifact-key-v1:WyJlcGlzb2RlLXZpZGVvIiwxLCJFMVMwMSJd": {
+                    "artifact_path": "videos/scene_E1S01.mp4",
+                    "basis_digest": "sha256-v1:" + "a" * 64,
+                    "content_digest": hashlib.sha256(b"mp4").hexdigest(),
+                    "content_size": stat.st_size,
+                    "content_mtime_ns": stat.st_mtime_ns,
+                }
+            },
+        )
+        service = ProjectArchiveService(pm)
+
+        from lib.infra.content_digest import reset_file_digest_cache_for_tests
+
+        reset_file_digest_cache_for_tests()
+        warm = service.prepare_export_file_manifest("demo", scope="full")
+        reset_file_digest_cache_for_tests()
+        cold = service.prepare_export_file_manifest("demo", scope="full")
+
+        assert [(entry.path, entry.sha256, entry.mode) for entry in cold.entries] == [
+            (entry.path, entry.sha256, entry.mode) for entry in warm.entries
+        ]
+
+    def test_seed_skips_an_unparseable_manifest_without_raising(self, tmp_path):
+        """清单读不出时种子直接跳过：清单本身的报错仍由后续导出流程负责。"""
+
+        pm = ProjectManager(tmp_path / "projects")
+        project_dir = _create_project(pm)
+        media = _aged_media(project_dir / "videos" / "scene_E1S01.mp4", b"mp4")
+        stat = media.stat()
+        _seed_manifest_facts(
+            project_dir,
+            {
+                "not-a-valid-key": {
+                    "artifact_path": "videos/scene_E1S01.mp4",
+                    "basis_digest": "sha256-v1:" + "a" * 64,
+                    "content_digest": hashlib.sha256(b"mp4").hexdigest(),
+                    "content_size": stat.st_size,
+                    "content_mtime_ns": stat.st_mtime_ns,
+                }
+            },
+        )
+        service = ProjectArchiveService(pm)
+
+        from lib.infra.content_digest import cached_file_digest
+
+        service._seed_recorded_digests(project_dir)
+
+        assert cached_file_digest(stat) is None

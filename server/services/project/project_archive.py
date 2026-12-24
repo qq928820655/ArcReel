@@ -62,7 +62,13 @@ from lib.config.resolver import VideoGenerationType, project_video_backend_ids
 from lib.episode.episode_ledger import parse_positive_episode_num
 from lib.infra.api_errors import BadGatewayError
 from lib.infra.async_thread import EventLoopBridge, run_noninterruptible_async
-from lib.infra.content_digest import digest_stream, sha256_file
+from lib.infra.content_digest import (
+    CONTENT_DIGEST_RE,
+    digest_stream,
+    file_identity,
+    remember_file_digest,
+    sha256_file,
+)
 from lib.infra.json_io import load_json
 from lib.infra.path_safety import PathTraversalError, safe_join, try_safe_join
 from lib.infra.validation_messages import ValidationResult, default_translate
@@ -1182,6 +1188,7 @@ class ProjectArchiveService:
         temp_dir = tempfile.TemporaryDirectory(prefix="arcreel-export-")
         try:
             snapshot_dir = Path(temp_dir.name) / project_name
+            self._seed_recorded_digests(source_dir)
             source_manifest_entries = self._capture_stable_visible_tree(source_dir, snapshot_dir)
             self._verify_remote_content(snapshot_dir, scope)
             snapshot_versions_path = snapshot_dir / "versions" / "versions.json"
@@ -1606,6 +1613,69 @@ class ProjectArchiveService:
                         snapshots.add(records[0]["file"])
         return trimmed, frozenset(snapshots)
 
+    def _seed_recorded_digests(self, source_dir: Path) -> None:
+        """把项目已记录的内容摘要登记进进程内摘要缓存，导出快照不必重读已算过的字节。
+
+        两条记录来源都按「记录之后文件未被改动」校验，与 ADR 0062 的 racy 规则同源：
+
+        - 产物清单的内容事实：``content_size`` 与纳秒 mtime 都与记录一致，且登记的 mtime 不早于
+          清单文件自身的 mtime 时，同一时间戳内的改写可能不改变任何 stat 项，按 racy 处理不登记。
+        - 版本记录的 ``content_digest``：记录只在写快照时落下，版本快照此后不再改写；快照的 mtime
+          晚于 ``versions.json`` 的 mtime 说明它是在记录之外被改过，不登记。带远端定位（``storage``）
+          的记录不登记：远端工作文件的内容要靠 ``_verify_remote_content`` 真读字节核对，不能拿同一
+          条记录里的摘要自证。
+
+        登记只填缓存、不改任何文件；登记后仍由 ``sha256_file`` 的 stat 标识命中与快照签名的稳定性
+        复核把关，未命中时照常读字节。读取失败或记录形状不对的条目一律跳过，不影响导出。
+        """
+
+        try:
+            manifest_snapshot = ProjectArtifactManifestAdapter(source_dir).read_snapshot()
+        except (ArtifactManifestError, OSError):
+            manifest_snapshot = None
+        if manifest_snapshot is not None and manifest_snapshot.file_stat is not None:
+            manifest_mtime_ns = manifest_snapshot.file_stat.st_mtime_ns
+            for entry in manifest_snapshot.entries.values():
+                content = entry.content
+                if content is None or content.mtime_ns >= manifest_mtime_ns:
+                    continue
+                path = try_safe_join(source_dir, entry.artifact_path, require_file=True)
+                if path is None:
+                    continue
+                try:
+                    file_stat = path.stat()
+                except OSError:
+                    continue
+                if (file_stat.st_size, file_stat.st_mtime_ns) != (content.size, content.mtime_ns):
+                    continue
+                remember_file_digest(file_stat, content.digest)
+
+        versions_path = source_dir / "versions" / "versions.json"
+        try:
+            versions_stat = versions_path.stat()
+            versions = json.loads(versions_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return
+        if not isinstance(versions, dict):
+            return
+        for _resource_type, _resource_id, record in iter_version_records(versions):
+            digest = record.get(CONTENT_DIGEST)
+            relative = record.get("file")
+            if not isinstance(relative, str) or not isinstance(digest, str) or STORAGE in record:
+                continue
+            if CONTENT_DIGEST_RE.fullmatch(digest) is None:
+                continue
+            path = try_safe_join(source_dir, relative, require_file=True)
+            if path is None:
+                continue
+            try:
+                file_stat = path.stat()
+            except OSError:
+                continue
+            if file_stat.st_mtime_ns > versions_stat.st_mtime_ns:
+                continue
+            remember_file_digest(file_stat, digest)
+
     def _capture_stable_visible_tree(
         self,
         source_dir: Path,
@@ -1719,6 +1789,7 @@ class ProjectArchiveService:
                     slots.append(None)
                 else:
                     with source_path.open("rb") as source, destination_path.open("wb") as destination:
+                        opened_stat = os.fstat(source.fileno())
 
                         def _copy_chunk(size: int, source=source, destination=destination) -> bytes:
                             chunk = source.read(size)
@@ -1726,7 +1797,15 @@ class ProjectArchiveService:
                             return chunk
 
                         hexdigest, _size, _content = digest_stream(_copy_chunk)
+                        completed_stat = os.fstat(source.fileno())
                     shutil.copystat(source_path, destination_path, follow_symlinks=False)
+                    # 复制时已读过源文件一遍：把摘要登记进缓存，后续 ``_visible_tree_signature``
+                    # 与产物规划对同一 inode 的取摘要直接命中，不再重读。
+                    if (
+                        file_identity(opened_stat) == file_identity(completed_stat)
+                        and opened_stat.st_ctime_ns == completed_stat.st_ctime_ns
+                    ):
+                        remember_file_digest(opened_stat, hexdigest)
                     slots.append((relative_file, hexdigest))
         if hardlinked:
             digests = self._hash_hardlinked_snapshot_members([path for _i, _rel, path in hardlinked])
