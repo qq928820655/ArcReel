@@ -12,6 +12,7 @@ import type {
   ImportConflictPolicy,
   ImportProjectResponse,
   ExportDiagnostics,
+  ExportFileManifest,
   FinalCutStatus,
   JianyingDraftStatus,
   JianyingVersion,
@@ -993,6 +994,24 @@ class API {
     scope: "full" | "current" = "full"
   ): string {
     return `${API_BASE}/projects/${encodeURIComponent(projectName)}/export?download_token=${encodeURIComponent(downloadToken)}&scope=${encodeURIComponent(scope)}`;
+  }
+
+  /**
+   * 项目导出的文件清单：与 ZIP 归档同口径，客户端按清单并发拉取原始文件自行打包。
+   * 准备清单同样要快照并逐件校验，大项目要几十秒，走慢请求通道。
+   */
+  static async getExportFileManifest(
+    projectName: string,
+    scope: "full" | "current" = "full"
+  ): Promise<ExportFileManifest> {
+    const payload = await this.requestSlow<ExportFileManifest & { diagnostics?: unknown }>(
+      `/projects/${encodeURIComponent(projectName)}/export/manifest?scope=${encodeURIComponent(scope)}`,
+      { method: "POST" }
+    );
+    return {
+      ...payload,
+      diagnostics: normalizeExportDiagnostics(payload.diagnostics),
+    };
   }
 
   // ==================== 剪辑时间线与出片 ====================

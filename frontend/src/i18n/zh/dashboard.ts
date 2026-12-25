@@ -436,6 +436,7 @@ export default {
   'toggle_options': '切换选项',
   'export_project_zip': '导出项目归档',
   'exporting_zip': '导出中…',
+  'project_zip_exported_with_diagnostics': '项目 ZIP 已导出，包含 {{count}} 条诊断',
   'export_zip': '导出项目',
   'export_renders_moved_hint': '成片与剪映草稿在各集的剪辑视图中导出。',
   'export_open_edit_view': '打开「{{name}}」的剪辑视图',

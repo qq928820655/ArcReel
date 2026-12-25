@@ -5,6 +5,8 @@ import { ArchiveDiagnosticsDialog } from "@/components/shared/ArchiveDiagnostics
 import { useAppStore } from "@/stores/app-store";
 import { errMsg } from "@/utils/async";
 import { triggerBrowserDownload } from "@/utils/download";
+import { getToken } from "@/utils/auth";
+import { canStreamToDisk, pickExportSink, writeExportZip } from "@/utils/export-zip";
 import type { ExportDiagnostics } from "@/types";
 import { ExportScopeDialog, type ExportScope } from "./ExportScopeDialog";
 
@@ -25,9 +27,20 @@ interface ProjectExport {
   element: ReactNode;
 }
 
+function diagnosticCount(found: ExportDiagnostics): number {
+  return found.blocking.length + found.auto_fixed.length + found.warnings.length;
+}
+
+function timestampSuffix(): string {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
 /**
- * 导出项目 ZIP：工作区顶栏与大厅卡片菜单共用。选定范围后由浏览器下载；顺利开始时不提示，
- * 导出包带诊断时提示条数并列出诊断，失败时提示原因并记入工作区通知。
+ * 导出项目 ZIP：工作区顶栏与大厅卡片菜单共用。浏览器支持 File System Access API 时按清单
+ * 多线程拉取并流式写盘，其他浏览器回退到服务端单流导出。导出包带诊断时提示条数并列出诊断，
+ * 失败时提示原因并记入工作区通知。
  */
 export function useProjectExport({ editViewEpisode, onOpenEditView }: ProjectExportOptions = {}): ProjectExport {
   const { t } = useTranslation("dashboard");
@@ -41,9 +54,32 @@ export function useProjectExport({ editViewEpisode, onOpenEditView }: ProjectExp
     setTarget(null);
     setExporting(projectName);
     try {
-      const { download_token, diagnostics: found } = await API.requestExportToken(projectName, scope);
-      triggerBrowserDownload(API.getExportDownloadUrl(projectName, download_token, scope));
-      const count = found.blocking.length + found.auto_fixed.length + found.warnings.length;
+      let found: ExportDiagnostics;
+      if (canStreamToDisk()) {
+        // 系统保存框要在用户点击的激活窗口内弹出；清单准备要几十秒，先拿可写文件再拉清单。
+        const picked = await pickExportSink(`${projectName}-${timestampSuffix()}.zip`);
+        if (picked.kind === "cancelled") return;
+        if (picked.kind === "sink") {
+          try {
+            const manifest = await API.getExportFileManifest(projectName, scope);
+            found = manifest.diagnostics;
+            await writeExportZip(manifest, picked.sink, { token: getToken() });
+          } catch (err) {
+            await picked.sink.abort?.();
+            throw err;
+          }
+          const count = diagnosticCount(found);
+          if (count > 0) {
+            setDiagnostics(found);
+            useAppStore.getState().pushToast(t("project_zip_exported_with_diagnostics", { count }), "warning");
+          }
+          return;
+        }
+      }
+      const result = await API.requestExportToken(projectName, scope);
+      found = result.diagnostics;
+      triggerBrowserDownload(API.getExportDownloadUrl(projectName, result.download_token, scope));
+      const count = diagnosticCount(found);
       if (count > 0) {
         setDiagnostics(found);
         useAppStore.getState().pushToast(t("project_zip_download_started_with_diagnostics", { count }), "warning");

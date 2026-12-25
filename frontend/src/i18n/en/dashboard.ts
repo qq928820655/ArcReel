@@ -438,6 +438,7 @@ export default {
   'toggle_options': 'Toggle options',
   'export_project_zip': 'Export project archive',
   'exporting_zip': 'Exporting...',
+  'project_zip_exported_with_diagnostics': 'Project ZIP exported, containing {{count}} diagnostics',
   'export_zip': 'Export project',
   'export_renders_moved_hint': 'Final cuts and Jianying drafts are exported from each episode’s edit view.',
   'export_open_edit_view': 'Open the edit view of "{{name}}"',

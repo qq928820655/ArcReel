@@ -50,6 +50,10 @@ export function defineRegionScenarios(region: string, scenarios: RegionScenario[
         test.slow(Boolean(scenario.slow));
         if (scenario.api) api.override(scenario.api);
         if (scenario.colorScheme) await page.emulateMedia({ colorScheme: scenario.colorScheme });
+        // 无头浏览器弹不出系统保存框，导出固定走回退的服务端单流导出；清单流式路径由单元测试覆盖。
+        await page.addInitScript(() => {
+          Object.defineProperty(window, "showSaveFilePicker", { value: undefined, configurable: true });
+        });
         if ((scenario.auth ?? "signed-in") === "signed-in") {
           await page.addInitScript((token) => localStorage.setItem("arcreel_auth_token", token), RECORDED_ACCESS_TOKEN);
         }

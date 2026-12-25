@@ -298,6 +298,41 @@ export interface ExportDiagnostics {
   warnings: ArchiveDiagnostic[];
 }
 
+/** 导出清单里一条文件的来源：公开媒体端点免认证直取、受保护端点带 Bearer 取、内联随清单携带字节。 */
+export type ExportFileMode = "public" | "protected" | "inline";
+
+export interface ExportFileEntry {
+  /** 归档内相对路径（不含项目根目录名）。 */
+  path: string;
+  /** 解压后的字节数。 */
+  size: number;
+  /** 解压后字节的 SHA-256（小写十六进制）。 */
+  sha256: string;
+  mode: ExportFileMode;
+  /** 拉取时在源项目里的相对路径，仅当它与归档内路径不同时给出（项目记忆旁路目录）。 */
+  source_path?: string;
+  /** `mode=inline` 时随清单携带的 base64 字节。 */
+  content_base64?: string;
+  /** `mode=inline` 时字节的压缩方式；当前只有 gzip。 */
+  content_encoding?: string | null;
+}
+
+export interface ExportFileUrls {
+  public: string;
+  protected: string;
+}
+
+/** 项目导出文件清单：与 ZIP 归档同口径，客户端按它并发拉取并自行打包。 */
+export interface ExportFileManifest {
+  project_name: string;
+  scope: "full" | "current";
+  manifest: Record<string, unknown>;
+  entries: ExportFileEntry[];
+  download_name: string;
+  urls: ExportFileUrls;
+  diagnostics: ExportDiagnostics;
+}
+
 export interface ImportProjectResponse {
   success: boolean;
   project_name: string;

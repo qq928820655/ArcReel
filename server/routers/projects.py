@@ -606,6 +606,8 @@ async def get_export_file_manifest(
             "public": "/api/v1/files/{project}/{path}",
             "protected": "/api/v1/projects/{project}/file-view/content?path={path}&download=1",
         },
+        # 与 /export/token 同一口径的导出诊断，供前端在多线程导出完成后展示
+        "diagnostics": manifest.diagnostics.to_export_payload(_t),
     }
     return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 

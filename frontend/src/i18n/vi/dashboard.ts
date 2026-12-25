@@ -440,6 +440,7 @@ export default {
   'export_failed': 'Xuất thất bại: {{message}}',
   'export_project_zip': 'Xuất bản lưu trữ dự án',
   'exporting_zip': 'Đang xuất...',
+  'project_zip_exported_with_diagnostics': 'Đã xuất ZIP dự án, gồm {{count}} mục chẩn đoán',
   'export_zip': 'Xuất dự án',
   'export_renders_moved_hint': 'Video thành phẩm và bản nháp Jianying được xuất trong chế độ dựng của từng tập.',
   'export_open_edit_view': "Mở chế độ dựng của '{{name}}'",

@@ -437,6 +437,7 @@ class ExportFileManifest:
     scope: str
     manifest: dict[str, Any]
     entries: tuple[ExportFileEntry, ...]
+    diagnostics: ArchiveDiagnostics
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -796,6 +797,7 @@ class ProjectArchiveService:
             scope=scope,
             manifest=prepared.manifest,
             entries=tuple(entries),
+            diagnostics=prepared.diagnostics,
         )
 
     def write_export_archive(self, prepared: PreparedProjectExport, sink: str | Path | Any) -> None:

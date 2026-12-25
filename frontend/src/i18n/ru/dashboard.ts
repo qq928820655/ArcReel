@@ -455,6 +455,7 @@ export default {
   'toggle_options': 'Переключить параметры',
   'export_project_zip': 'Экспортировать архив проекта',
   'exporting_zip': 'Экспорт…',
+  'project_zip_exported_with_diagnostics': 'ZIP-архив проекта экспортирован, включает {{count}} сообщений диагностики',
   'export_zip': 'Экспортировать проект',
   'export_renders_moved_hint': 'Готовые видео и черновики Jianying экспортируются в режиме монтажа каждой серии.',
   'export_open_edit_view': 'Открыть режим монтажа «{{name}}»',
