@@ -238,6 +238,7 @@ def isolated_data_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     用例自己 setenv ``ARCREEL_DATA_DIR`` 后首次调用即按新值解析。会 import 应用模块的
     autouse fixture 须声明依赖本 fixture，其间触发的解析才落在临时根上。
     """
+    from lib.artifacts.typed_media_basis_cache import reset_typed_media_basis_cache_for_tests
     from lib.infra.app_data_dir import reset_for_tests
     from lib.project.project_manager import reset_project_manager_for_tests
     from lib.project.reference_index import ReferenceIndex
@@ -252,6 +253,7 @@ def isolated_data_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     ReferenceIndex.reset_cache_for_tests()
     reset_export_snapshots_for_tests()
     reset_project_detail_cache_for_tests()
+    reset_typed_media_basis_cache_for_tests()
     yield
     reset_for_tests()
     reset_project_manager_for_tests()
@@ -259,6 +261,7 @@ def isolated_data_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     ReferenceIndex.reset_cache_for_tests()
     reset_export_snapshots_for_tests()
     reset_project_detail_cache_for_tests()
+    reset_typed_media_basis_cache_for_tests()
 
 
 @pytest.fixture(autouse=True)

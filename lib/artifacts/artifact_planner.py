@@ -441,6 +441,52 @@ class TargetStatePlanner:
         self._records_gaps = project_basis_records_gaps(self.project)
         self._unreadable_grid_ids: set[str] = set()
 
+    @property
+    def project_bytes_snapshot(self) -> bytes:
+        """本规划器读取的 ``project.json`` 字节（跨签名目标依据缓存的指纹输入）。"""
+
+        return self.project_bytes
+
+    def episode_script_bytes(self, episode_number: int) -> bytes | None:
+        """指定集剧本的原始字节（已由本规划器读取并登记在依赖表里的那份）。"""
+
+        for episode in self.episodes:
+            if episode.episode == episode_number:
+                raw = self.dependencies.get(episode.script_path)
+                return raw if raw is not None else None
+        return None
+
+    def episode_script_items(self, episode_number: int) -> tuple[list[Any], str] | None:
+        """指定集的剧本单元列表与 id 字段名；未加载到该集时返回 ``None``。"""
+
+        for episode in self.episodes:
+            if episode.episode == episode_number:
+                return list(episode.items), episode.id_field
+        return None
+
+    def reference_catalog_snapshot(self) -> ReferenceCatalog:
+        """本规划器基于当前 ``project`` 构造的引用目录（规划期内复用同一份）。"""
+
+        return self._reference_catalog_for_plan()
+
+    def episode_kind(self, episode_number: int) -> str | None:
+        """指定集的结构类型（``scenes`` / ``video_units``），未加载到该集时返回 ``None``。"""
+
+        for episode in self.episodes:
+            if episode.episode == episode_number:
+                return episode.kind
+        return None
+
+    def load_typed_media_versions(self) -> Mapping[str, Any]:
+        """加载本规划器使用的 ``versions/versions.json`` 映射（与其它规划分支同一份）。"""
+
+        return self._load_versions()
+
+    def registered_media_digest_for(self, key: ArtifactKey, artifact_path: str) -> str | None:
+        """公开包装 ``_registered_media_digest``：正式文件与清单登记版本一致时返回其内容指纹。"""
+
+        return self._registered_media_digest(key, artifact_path)
+
     def _legacy_audio_entries(self) -> Mapping[ArtifactKey, ArtifactManifestEntry] | None:
         """Audio claims for legacy narrated durations; ``None`` reads them from storage."""
 

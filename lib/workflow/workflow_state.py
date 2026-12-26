@@ -20,7 +20,7 @@ from typing import Any, ClassVar, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from lib.artifacts.artifact_activation import ArtifactComparer, ArtifactCurrencyResolver, RegisteredArtifactResolver
-from lib.artifacts.artifact_currency import ArtifactComparisonCache
+from lib.artifacts.artifact_currency import ArtifactComparisonCache, reset_typed_media_basis_cache_for_tests
 from lib.artifacts.artifact_manifest import ArtifactKey, ArtifactManifestError, ArtifactStatus
 from lib.edit_timeline.errors import EditTimelineError
 from lib.edit_timeline.store import EditTimelineStore
@@ -693,6 +693,7 @@ class WorkflowStateService:
             cls._media_collection_cache.clear()
         with cls._artifact_comparison_caches_lock:
             cls._artifact_comparison_caches.clear()
+        reset_typed_media_basis_cache_for_tests()
 
     @staticmethod
     def _artifact_state(

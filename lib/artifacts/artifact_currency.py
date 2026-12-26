@@ -6,15 +6,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from lib.artifacts.artifact_manifest import (
     ArtifactBasis,
     ArtifactComparison,
     ArtifactKey,
+    ArtifactKind,
     ArtifactManifest,
     ArtifactManifestEntry,
     ArtifactManifestError,
@@ -23,12 +25,29 @@ from lib.artifacts.artifact_manifest import (
     ProjectArtifactManifestAdapter,
 )
 from lib.artifacts.artifact_planner import SharedVersionMetadata, TargetStatePlanner, episode_scope_for_key
+from lib.artifacts.typed_media_basis_cache import (
+    TypedMediaBasisCache,
+    eligible_typed_media_item,
+    shared_typed_media_basis_cache,
+    video_basis_base_key,
+    video_basis_candidate_paths,
+    video_basis_image_tokens,
+)
 from lib.project.project_migration_failure import ProjectMigrationError
 from lib.project.project_schema import (
     CURRENT_PROJECT_SCHEMA_VERSION,
     parse_project_schema_version,
     project_schema_is_current,
 )
+
+_TYPED_BASIS_CACHE_MISS = object()
+"""跨签名目标依据缓存未命中的哨兵（区别于缓存里合法存下的 ``None``）。"""
+
+
+def reset_typed_media_basis_cache_for_tests() -> None:
+    """清空跨项目签名的视频目标依据缓存（测试隔离用）。"""
+
+    shared_typed_media_basis_cache().clear()
 
 
 def read_artifact_content_digest(
@@ -158,8 +177,13 @@ class ArtifactCurrencyResolver:
         project_dir: Path,
         *,
         comparison_cache: ArtifactComparisonCache | None = None,
+        typed_basis_cache: TypedMediaBasisCache | None = None,
     ) -> None:
-        self._project_dir = Path(project_dir)
+        self._project_dir = Path(project_dir).resolve()
+        # 跨项目签名的视频目标依据缓存：按单件视频自身输入指纹命中，与上面的整项目签名缓存互补。
+        # 显式传 typed_basis_cache=None 的调用方可通过 use_shared_typed_basis_cache=False 关闭。
+        self._typed_basis_cache = shared_typed_media_basis_cache() if typed_basis_cache is None else typed_basis_cache
+        self._project_sha256: str | None = None
         # 可选的跨请求共享比对缓存：命中即跳过该件产物的全部比对（观察、基线重建、清单比对）。
         # 未注入时保持原有「每次请求各自比对」的行为。
         self._comparison_cache = comparison_cache
@@ -216,13 +240,102 @@ class ArtifactCurrencyResolver:
             if self._comparison_cache is not None:
                 self._comparison_cache.put(key, artifact_path, admission)
             return admission
-        expected = self._planner_for(key).resolve_key(key)
+        expected = self._resolve_typed_video_expected(key, artifact_path)
+        if expected is _TYPED_BASIS_CACHE_MISS:
+            expected = self._planner_for(key).resolve_key(key)
         comparison = self._manifest.compare_observed_entry(
             key, observation=self._observe(artifact_path), expected=expected, entries=entries
         )
         if self._comparison_cache is not None:
             self._comparison_cache.put(key, artifact_path, comparison)
         return comparison
+
+    def _resolve_typed_video_expected(
+        self, key: ArtifactKey, artifact_path: str
+    ) -> ArtifactManifestEntry | object | None:
+        """查跨签名视频目标依据缓存；命中返回目标条目（含 ``None``），未命中或不适用返回哨兵。
+
+        只替代 ``resolve_key`` 里重建目标依据的那一步：正式文件准入、观察与最终清单比对在
+        ``compare`` 中每次照常执行。期望条目由当前脚本条目与媒体内容证明算出，与清单其它条目无关。
+        """
+        if key.kind is not ArtifactKind.EPISODE_VIDEO:
+            return _TYPED_BASIS_CACHE_MISS
+        episode_number = cast(int, key.components[0])
+        resource_id = cast(str, key.components[1])
+        planner = self._planner_for(key)
+        planner.load_episodes()
+        items_info = planner.episode_script_items(episode_number)
+        if items_info is None:
+            return _TYPED_BASIS_CACHE_MISS
+        items, id_field = items_info
+        resource_type = "reference_videos" if planner.episode_kind(episode_number) == "video_units" else "videos"
+        versions = planner.load_typed_media_versions()
+        eligible = eligible_typed_media_item(
+            project=planner.project,
+            script_items=items,
+            id_field=id_field,
+            resource_id=resource_id,
+            artifact_path=artifact_path,
+            versions=versions,
+            resource_type=resource_type,
+        )
+        if eligible is None:
+            return _TYPED_BASIS_CACHE_MISS
+        item, record = eligible
+        artifact_digest = planner.registered_media_digest_for(key, artifact_path)
+        project_key = str(self._project_dir)
+        # project_bytes 在同一次 resolver 内共享且规划期不变，sha256 只在首次用到时算一次。
+        if self._project_sha256 is None:
+            self._project_sha256 = hashlib.sha256(planner.project_bytes_snapshot).hexdigest()
+        base_key = video_basis_base_key(
+            project_sha256=self._project_sha256,
+            item=item,
+            record=record,
+            artifact_digest=artifact_digest,
+        )
+        if base_key is not None:
+            # 快路径：基础指纹一致时直接复用缓存记录的候选图片路径列表，省掉正文提及解析。
+            cached_paths = self._typed_basis_cache.get_cached_image_paths(project_key, key, base_key)
+            if cached_paths is not None and len(cached_paths) >= 2:
+                tokens = video_basis_image_tokens(self._project_dir, cached_paths)
+                hit, cached_entry = self._typed_basis_cache.get_matching(
+                    project_key,
+                    key,
+                    base_key,
+                    image_paths=cached_paths,
+                    image_tokens=tokens,
+                )
+                if hit:
+                    return cached_entry
+
+        catalog = planner.reference_catalog_snapshot()
+        image_paths = (
+            video_basis_candidate_paths(
+                project_dir=self._project_dir, project=planner.project, item=item, catalog=catalog
+            )
+            if base_key is not None
+            else None
+        )
+        snapshot = self._snapshot_for_paths(image_paths)
+        expected = planner.resolve_key(key)
+        # 规划结束后重取图片指纹：与规划前一致才写入，避免把规划中途文件变动的结果存成稳定结论。
+        if base_key is not None and image_paths is not None and snapshot is not None:
+            after = self._snapshot_for_paths(image_paths)
+            if after is not None and after == snapshot:
+                self._typed_basis_cache.put(
+                    project_key,
+                    key,
+                    base_key,
+                    image_paths=image_paths,
+                    image_tokens=snapshot,
+                    entry=expected,
+                )
+        return expected
+
+    def _snapshot_for_paths(self, image_paths: tuple[str | None, ...] | None) -> tuple[tuple[object, ...], ...] | None:
+        if image_paths is None or len(image_paths) < 2:
+            return None
+        return video_basis_image_tokens(self._project_dir, image_paths)
 
     def resolve_basis(self, key: ArtifactKey) -> ArtifactBasis | None:
         """Canonical basis of *key* from this resolver's planners; ``None`` when none is derivable."""
