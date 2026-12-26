@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as FastAPIPath
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
@@ -99,6 +99,7 @@ from lib.workflow.workflow_state import (
     WorkflowRequestError,
     WorkflowStateService,
     WorkflowStatus,
+    project_signature,
 )
 from server.auth import (
     DOWNLOAD_TOKEN_EXPIRY_SECONDS,
@@ -111,6 +112,7 @@ from server.dependencies import require_project_migration_ok
 from server.i18n import DisplayNamesCatalog, Locale, Translator
 from server.routers._coalesce import RequestCoalescer
 from server.routers._episode_source_errors import episode_source_http_error
+from server.routers._file_responses import is_not_modified
 from server.routers._script_edits import (
     execute_current_script_edit,
     require_script_edit_result,
@@ -137,6 +139,12 @@ from server.services.project.project_archive import (
     take_export_snapshot,
 )
 from server.services.project.project_cover import resolve_project_cover
+from server.services.project.project_detail_cache import (
+    ProjectDetailResponse,
+    get_cached_project_detail,
+    render_project_detail,
+    store_project_detail,
+)
 from server.services.project.project_retirement import restore_retired_project, retire_project_on, retiring_project
 from server.services.tasks.video_caps import (
     capability_request_facts,
@@ -1047,18 +1055,30 @@ async def get_workflow_plan(name: str, request: WorkflowPlanRequest, current_use
 @router.get("/projects/{name}")
 async def get_project(
     name: str,
+    request: Request,
     _t: Translator,
     locale: Locale,
     summaries: WorkflowStateServiceDep,
     coalescer: Annotated[RequestCoalescer, Depends(get_project_detail_coalescer)],
 ):
-    """获取项目详情（含实时计算字段）。同一项目、同一语言的并发请求合流计算。"""
+    """获取项目详情（含实时计算字段）。
+
+    同一项目、同一语言的并发请求合流计算；项目文件签名与语言未变时复用上次渲染的 JSON 与
+    gzip 字节，不再读盘与重算。响应带内容哈希 ETag，客户端带 If-None-Match 再验证且内容
+    未变时返回 304。
+    """
     try:
 
-        def _sync():
+        def _sync() -> ProjectDetailResponse:
             manager = get_project_manager()
             if not manager.project_exists(name):
                 raise HTTPException(status_code=404, detail=_t("project_not_found", name=name))
+
+            project_path = manager.get_project_path(name)
+            signature = project_signature(project_path)
+            cached = get_cached_project_detail(project_path, locale, signature)
+            if cached is not None:
+                return cached
 
             project = manager.load_project(name)
 
@@ -1087,16 +1107,19 @@ async def get_project(
             project = annotate_derivative_references(project, scripts.values())
 
             # 计算媒体文件指纹（用于前端内容寻址缓存）
-            project_path = manager.get_project_path(name)
             fingerprints = compute_asset_fingerprints(project_path)
 
-            return {
-                "project": project,
-                "scripts": scripts,
-                "asset_fingerprints": fingerprints,
-            }
+            response = render_project_detail(
+                {
+                    "project": project,
+                    "scripts": scripts,
+                    "asset_fingerprints": fingerprints,
+                }
+            )
+            store_project_detail(project_path, locale, signature, response)
+            return response
 
-        return await coalescer.run((name, locale), lambda: run_sync_transaction(_sync))
+        detail = await coalescer.run((name, locale), lambda: run_sync_transaction(_sync))
     except FileNotFoundError as exc:
         raise NotFoundError("project_not_found", name=name) from exc
     except (HTTPException, ApiError):
@@ -1104,6 +1127,26 @@ async def get_project(
     except Exception as exc:
         logger.exception("请求处理失败")
         raise HTTPException(status_code=500, detail=_t("internal_server_error")) from exc
+
+    # 大响应直接发预算好的 gzip 字节（与压缩中间件的协商口径一致），不再让中间件对同一份
+    # 数 MB 正文现场压缩一遍。未压缩分支的 Vary: Accept-Encoding 由压缩中间件在响应体达到
+    # 其门槛时补上，这里不重复声明，避免出现重复的 Vary 值。
+    gzip_encoding = "gzip" in request.headers.get("accept-encoding", "") and len(detail.body) >= 500
+    etag = detail.etag_for(gzip_encoding=gzip_encoding)
+    headers = {
+        "ETag": etag,
+        # 认证接口：只允许浏览器私有缓存，每次使用前必须再验证（命中返回 304）
+        "Cache-Control": "private, no-cache",
+        # 内容随语言变化；大响应的 gzip 与 identity 是两种表示，另声明 Accept-Encoding
+        "Vary": "Accept-Language, Accept-Encoding" if gzip_encoding else "Accept-Language",
+    }
+    if is_not_modified(etag, request):
+        headers["Vary"] = "Accept-Language, Accept-Encoding"
+        return Response(status_code=304, headers=headers)
+    if gzip_encoding:
+        headers["Content-Encoding"] = "gzip"
+        return Response(content=detail.gzip_body, media_type="application/json", headers=headers)
+    return Response(content=detail.body, media_type="application/json", headers=headers)
 
 
 @router.get("/projects/{name}/agent-profile")

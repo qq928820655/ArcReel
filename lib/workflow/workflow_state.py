@@ -494,7 +494,7 @@ def _episodes_summary(episodes: list[EpisodeSummary]) -> EpisodesSummary:
 #: verified 摘要缓存的存活时长。仅作兜底：正常情况下文件签名变化即失效，TTL 只负责
 #: 收住「签名没覆盖到的输入被外部改动」这种边角情形，不做正确性担保。
 #:
-#: 正确性由签名担保（见 ``_project_signature``，已剪枝 renders 等高频目录），TTL 只用于
+#: 正确性由签名担保（见 ``project_signature``，已剪枝 renders 等高频目录），TTL 只用于
 #: 回收长期不访问项目的内存。取 30s 时，用户操作间隔普遍大于它，签名没变也会周期性触发
 #: 一次秒级全量比对（78 集实测 6-7s），详情接口每次点开都要白屏等待；放宽到 10 分钟，
 #: 项目实质变化仍由签名即时失效，无变化期间不再周期性重算。
@@ -528,7 +528,7 @@ _SIGNATURE_DIRS = frozenset(
 )
 
 #: 计算项目签名时参与的项目根文件：项目本体、产物清单与根媒体文件（如风格参考图）。
-_SIGNATURE_ROOT_FILES = frozenset({".arcreel_artifacts.json", "project.json"})
+_SIGNATURE_ROOT_FILES = frozenset({".arcreel_artifacts.json", ".migration_failure.json", "project.json"})
 _SIGNATURE_ROOT_MEDIA_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".mp4"})
 
 
@@ -546,7 +546,7 @@ class _StatusCacheEntry:
     stored_at: float
 
 
-def _project_signature(project_path: Path) -> tuple[tuple[str, int, int], ...]:
+def project_signature(project_path: Path) -> tuple[tuple[str, int, int], ...]:
     """项目目录下参与产物时效判定的文件的 ``(相对路径, 大小, mtime_ns)`` 快照。
 
     只扫描 ``_SIGNATURE_DIRS`` 这些与产物时效相关的目录，加项目根下的
@@ -665,7 +665,7 @@ class WorkflowStateService:
 
         签名在此现算，保证与本项目文件现状一致；文件一变签名随之不同，缓存整体重建。
         """
-        cache = cls._shared_comparison_cache(project_path, _project_signature(project_path))
+        cache = cls._shared_comparison_cache(project_path, project_signature(project_path))
         assert cache is not None
         return cache
 
@@ -1034,7 +1034,7 @@ class WorkflowStateService:
     def get_status(self, project_name: str, episode: int | None = None) -> WorkflowStatus:
         """项目制作状态；按项目签名缓存，未变化时直接复用。
 
-        签名只读文件元数据、已剪枝运行时目录（见 ``_project_signature``），项目实质变化时
+        签名只读文件元数据、已剪枝运行时目录（见 ``project_signature``），项目实质变化时
         立即失效；无变化期间复用，避免详情页随每次快照 / 任务变化都触发 6-25s 全量比对。
         迁移失败、项目数据不可读等分支同样缓存——它们同样是签名的确定函数。
 
@@ -1043,12 +1043,12 @@ class WorkflowStateService:
         """
         project_path = self.pm.get_project_path(project_name)
         cache_key = (str(project_path.resolve()), episode)
-        signature = _project_signature(project_path)
+        signature = project_signature(project_path)
         cached = self._status_cache_hit(cache_key, signature)
         if cached is not None:
             return cached
         with self._compute_lock(("status", cache_key)):
-            signature = _project_signature(project_path)
+            signature = project_signature(project_path)
             cached = self._status_cache_hit(cache_key, signature)
             if cached is not None:
                 return cached
@@ -1125,7 +1125,7 @@ class WorkflowStateService:
             return []
         if not isinstance(project, dict) or load_migration_verdict(project_path) is not None:
             return []
-        shared = self._shared_facts(project_path, project, _project_signature(project_path))
+        shared = self._shared_facts(project_path, project, project_signature(project_path))
         if shared.blockers:
             return []
         steps: list[EpisodeNextStep] = []
@@ -1174,7 +1174,7 @@ class WorkflowStateService:
         """按项目文件签名复用最近的 ``verified`` 摘要。
 
         签名不变且未过 TTL 时直接返回缓存；任一不成立就在项目级单飞锁内重算并写回。签名只读
-        文件元数据（见 ``_project_signature``），代价远低于一次全量比对。``preloaded_scripts``
+        文件元数据（见 ``project_signature``），代价远低于一次全量比对。``preloaded_scripts``
         只影响剧本读取的来源、不改变摘要内容，故不进缓存键——缓存命中时调用方已读好的剧本被
         忽略，换来的是避免一次重复比对，这是此处想要的取舍。
 
@@ -1185,13 +1185,13 @@ class WorkflowStateService:
 
         project_path = self.pm.get_project_path(project_name)
         cache_key = str(project_path.resolve())
-        signature = _project_signature(project_path)
+        signature = project_signature(project_path)
         cached = self._summary_cache_hit(cache_key, signature)
         if cached is not None:
             return cached
         with self._compute_lock(("summary", cache_key)):
             # 等锁期间可能已被别的线程算好：按最新签名复查一次，命中即复用。
-            signature = _project_signature(project_path)
+            signature = project_signature(project_path)
             cached = self._summary_cache_hit(cache_key, signature)
             if cached is not None:
                 return cached

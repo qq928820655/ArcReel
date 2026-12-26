@@ -243,6 +243,7 @@ def isolated_data_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     from lib.project.reference_index import ReferenceIndex
     from lib.workflow.workflow_state import WorkflowStateService
     from server.services.project.project_archive import reset_export_snapshots_for_tests
+    from server.services.project.project_detail_cache import reset_project_detail_cache_for_tests
 
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(tmp_path_factory.mktemp("data-root")))
     reset_for_tests()
@@ -250,12 +251,14 @@ def isolated_data_root(tmp_path_factory: pytest.TempPathFactory, monkeypatch: py
     WorkflowStateService.reset_summary_cache_for_tests()
     ReferenceIndex.reset_cache_for_tests()
     reset_export_snapshots_for_tests()
+    reset_project_detail_cache_for_tests()
     yield
     reset_for_tests()
     reset_project_manager_for_tests()
     WorkflowStateService.reset_summary_cache_for_tests()
     ReferenceIndex.reset_cache_for_tests()
     reset_export_snapshots_for_tests()
+    reset_project_detail_cache_for_tests()
 
 
 @pytest.fixture(autouse=True)

@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from fastapi import Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from starlette.staticfiles import NotModifiedResponse
 
 #: 带版本键（?v= / ?fp= / versions/ 快照）的 URL 内容不变，浏览器可永久复用
@@ -33,6 +34,17 @@ def guess_media_type(path: str | os.PathLike[str]) -> str:
     进程内首次调用会加载系统 mime 表（读文件），调用方放进工作线程。
     """
     return mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+def is_not_modified(etag: str, request: Request) -> bool:
+    """请求带的校验器与给定 ETag 一致时返回 ``True``（仅 GET / HEAD）。
+
+    复用 ``StaticFiles.is_not_modified`` 的判定（If-None-Match 优先，支持列表与 ``W/``
+    前缀），供内存渲染响应（如项目详情）做 304 再验证，与文件响应的语义保持一致。
+    """
+    if request.method not in ("GET", "HEAD"):
+        return False
+    return _CONDITIONAL_CHECKER.is_not_modified(Headers({"etag": etag}), request.headers)
 
 
 def cached_file_response(
